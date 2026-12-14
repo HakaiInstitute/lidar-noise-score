@@ -1,120 +1,217 @@
 # lidar-noise-ml
 
-Automatic noise labelling (ASPRS Class 7 Low Noise / Class 18 High Noise) for aerial LiDAR point clouds using **PDAL + Python + LightGBM**, with first-class support for streaming spatial patches directly from **COPC** assets in the Hakai STAC catalog (`https://hive.hakai.org/stac`).
+Automatic noise labelling (**ASPRS Class 7 Low Noise** and **Class 18 High Noise**) for aerial LiDAR point clouds using **PDAL + Python + LightGBM**, with native HTTP range-request streaming from **COPC** assets in the Hakai STAC catalog (`https://hive.hakai.org/stac`).
 
-## Why this design?
+---
 
-1. **Streams COPC patches over HTTP (no 150 GB downloads):** `aco-surveys` COPCs on `hive.hakai.org` range from ~0.7 GB to >150 GB. `readers.copc` fetches buffered spatial patches (e.g., `100 m × 100 m` core + `20 m` edge buffer) sampled strictly inside each survey's `proj:geometry` polygon.
-2. **Handles uncalibrated intensities + Riegl extra dimensions:** Raw `Intensity` is converted into flight-line robust z-scores (`PointSourceId`) and 2D local neighborhood ratios/z-scores (`5 m` and `20 m` cells). When present in a COPC, Riegl waveform/calibration dimensions (`Reflectance`, `Amplitude`, `Deviation`, `Pulse width`, `ScanChannel`) are automatically included and gracefully degrade to `NaN` (handled natively by LightGBM) when absent.
-3. **Handles ground-biased archive labels (2-stage workflow):**
-   - **Stage 1 (`--mode ground-band`):** Trains on existing archive labels restricted to the ground/below-ground band (`rough_hag < 1.5 m` or flagged Class 7), where historical QC reliably flagged noise without poisoning negatives with unflagged high noise.
-   - **Stage 2 (`--mode full` + active learning):** Uses `scripts/05_active_learning_qa.py` to export high-probability *unflagged* noise candidates as compact LAZ patches with a `NoiseProb` ExtraBytes dimension for fast review in CloudCompare/QGIS, then retrains across the full vertical column (Class 7 + Class 18).
+## Design Highlights
+
+1. **Stream COPC patches over HTTP (no 150 GB downloads):** `aco-surveys` COPC files on `hive.hakai.org` range from ~0.7 GB to >150 GB (up to 9.3B points). `readers.copc` streams only buffered spatial patches (e.g., `150 m × 150 m` core + `20 m` buffer) sampled strictly inside each survey's `proj:geometry` polygon, then crops the buffer so tile edges never look like low-density noise.
+2. **No train/serve label leakage:** Existing `Classification` values are copied into `OrigClass` and reset to `1` before running `filters.elm`, `filters.smrf`, and `filters.hag_nn`, so training and inference always compute identical features.
+3. **Uncalibrated intensities + optional Riegl dimensions:** Raw `Intensity` is never used directly—instead it is converted to per-swath (`PointSourceId`) robust z-scores and local 2D neighborhood ratios/z-scores (`5 m` and `20 m` cells). When present in a COPC, Riegl dimensions (`Reflectance`, `Amplitude`, `Deviation`, `Pulse width`, `ScanChannel`) are automatically included and gracefully fall back to `NaN` (handled natively by LightGBM) when absent.
+4. **Two-stage training for ground-biased archive labels:**
+   - **Stage 1 (`--mode ground-band`):** Trains on existing archive labels only within the ground/below-ground zone (`rough_hag <= 1.5 m` or flagged Class 7), where historical QC reliably separated noise from ground without poisoning negatives with unflagged mid-air/high noise.
+   - **Stage 2 (`--mode full` + active learning):** Exports compact review LAZ clips with a `NoiseProb` ExtraBytes dimension so an analyst can rapidly confirm missed noise (both Class 7 and Class 18) in CloudCompare/QGIS and retrain across the entire vertical column.
+
+---
 
 ## Setup
 
-Uses [Pixi](https://pixi.sh/) so native `pdal`, `python-pdal`, and `lightgbm` (`libomp`) install cleanly on macOS arm64 and Linux:
+Uses [Pixi](https://pixi.sh/) with `libpdal-core` and `python-pdal` locked for both `linux-64` and `osx-arm64` in `pixi.lock`.
 
 ```bash
+git clone git@github.com:tayden/lidar-noise-ml.git
+cd lidar-noise-ml
 pixi install
 pixi run test
 ```
 
-## Quickstart Workflow
+> **Network note:** Streaming COPCs from `https://hive.hakai.org/stac` requires access to the local Hakai network. All scripts also accept local `.las`/`.laz`/`.copc.laz` files.
 
-### 1. Inspect 2024+ COPC surveys in Hakai STAC
+---
 
-Note: In `https://hive.hakai.org/stac`, the `aco-release` COPC files live under the `aco-surveys` collection (`pointcloud` asset).
+## Example End-to-End Training Workflow
+
+Below is a full worked example starting from the 2024+ `aco-surveys` COPC archive on a Linux server.
+
+### Step 1 — Discover available 2024+ COPC surveys
+
+In `https://hive.hakai.org/stac`, the `aco-release` COPC files live under the **`aco-surveys`** collection (`pointcloud` asset).
 
 ```bash
-pixi run list-stac --since 2024-01-01 --out data/surveys_2024plus.parquet
+pixi run list-stac \
+  --since 2024-01-01 \
+  --out data/surveys_2024plus.parquet
 ```
 
-### 2. Sample buffered COPC patches & extract features
+This prints a summary table of surveys with file size, point count, CRS, and available Riegl extra dimensions (`Reflectance`, `Amplitude`, `Deviation`, `Pulse width`), and saves the full table to `data/surveys_2024plus.parquet`.
 
-Stream random interior patches from 2024+ surveys, run the PDAL pre-pass (`filters.cluster`, `filters.elm`, rough `filters.smrf` + `filters.hag_nn`), extract multi-scale geometric + relative-intensity + cross-swath features, crop the 20 m buffer, and save feature shards:
+### Step 2 — Sample buffered COPC patches & extract features
+
+Stream buffered interior patches spread evenly across 2024+ surveys, run the PDAL pre-pass, compute all 49 features, drop the 20 m edge buffer, retain **100% of noise points + hard negatives** (below-ground / sparse clean points) + a 20% random subsample of easy clean points, and save one Parquet shard per patch:
 
 ```bash
 pixi run sample \
   --since 2024-01-01 \
-  --max-surveys 15 \
-  --patches-per-survey 4 \
-  --patch-size 100 \
+  --max-surveys 30 \
+  --patches-per-survey 6 \
+  --patch-size 150 \
   --buffer 20 \
-  --out-dir data/patches
+  --clean-keep-frac 0.2 \
+  --out-dir data/patches_2024plus
 ```
 
-You can also extract features from local `.las`/`.laz`/`.copc.laz` tiles:
+**Tips:**
+- **Resumable:** Existing `<patch_id>.parquet` files in `--out-dir` are automatically skipped, so if a run is interrupted (or you increase `--patches-per-survey`), you can re-run safely.
+- **Check label counts:** When sampling finishes, inspect `data/patches_2024plus/manifest.csv` (and the printed per-survey summary table) to verify how many `n_low_noise_c7`, `n_high_noise_c18`, and `n_withheld` points were captured across surveys.
+- **Target specific surveys** if you know certain flights have good Class 7/18 coverage or tricky environments (water, steep cliffs, fog, powerlines):
 
 ```bash
-pixi run sample --local-glob "data/clean_tiles/*.laz" --out-dir data/clean_patches
+pixi run sample \
+  --survey-id 26_4031_02 \
+  --survey-id 26_4012_05 \
+  --survey-id 25_4027_02 \
+  --patches-per-survey 10 \
+  --patch-size 150 \
+  --out-dir data/patches_2024plus
 ```
 
-### 3. Train LightGBM noise classifier
+### Step 3 — Train Stage 1 model (ground-biased archive labels)
 
-**Stage 1 (using existing ground-biased archive labels):**
+Because historical archive noise flags were primarily added to keep noise out of the ground class, train Stage 1 in `ground-band` mode first:
 
 ```bash
 pixi run train \
-  --patches-dir data/patches \
+  --patches-dir data/patches_2024plus \
   --mode ground-band \
   --hag-max 1.5 \
+  --n-splits 5 \
   --out-dir models/stage1_ground_band
 ```
 
-**Stage 2 (on fully cleaned tiles covering Class 7 + Class 18):**
+Pass `--include-withheld` if your QC workflow used the LAS `Withheld` bit rather than (or in addition to) ASPRS Class 7.
 
-```bash
-pixi run train \
-  --patches-dir data/clean_patches \
-  --mode full \
-  --out-dir models/stage2_full
-```
+**Outputs written to `models/stage1_ground_band/`:**
+- `model.joblib` — 5-fold LightGBM ensemble + feature schema + recommended F1 threshold.
+- `metrics.json` — Out-of-fold PR-AUC, ROC-AUC, precision/recall, and best F1 threshold (evaluated with `GroupKFold` by `survey_id`, so points from the same flight never leak between train and validation).
+- `feature_importances.csv` — Mean split gain per feature. Check this first to confirm physical signals (`deviation`, `reflectance`, `dz_p05_*`, `log_cluster_size`, `d_ratio_31_5`, `cross_swath_d3d`, `I_local_z_*`) are driving predictions rather than a single artifact.
 
-Cross-validation always groups by **survey ID** (`GroupKFold`) so points from the same flight never leak across train/validation splits.
+### Step 4 — Active-learning QA pass (build a clean full-column dataset)
 
-### 4. Predict & write `NoiseProb` for QA (or flag classes directly)
-
-On a local LAZ/COPC file:
-
-```bash
-pixi run predict \
-  --model models/stage1_ground_band/model.joblib \
-  --input path/to/tile.laz \
-  --output outputs/tile_scored.laz \
-  --threshold 0.75
-```
-
-Or directly on a bounding box from a STAC survey COPC:
-
-```bash
-pixi run predict \
-  --model models/stage1_ground_band/model.joblib \
-  --survey-id 26_4061_02 \
-  --bounds 510000 5541000 510250 5541250 \
-  --output outputs/26_4061_02_patch_scored.laz
-```
-
-### 5. Active-learning QA export
-
-Find the highest-probability **unflagged** noise candidates across scored patches and export compact review LAZ clips (with `NoiseProb` ExtraBytes) for quick cleanup in CloudCompare/QGIS:
+Use the Stage 1 model to score patches from diverse surveys and rank them by how many **high-probability unflagged points** they contain:
 
 ```bash
 pixi run qa-export \
   --model models/stage1_ground_band/model.joblib \
-  --survey-id 26_4061_02 \
-  --patches 6 \
+  --survey-id 26_4031_02 \
+  --patches 8 \
+  --patch-size 150 \
   --min-prob 0.4 \
   --out-dir outputs/qa_review
 ```
 
-## Feature Set Summary
+Repeat for 3–5 representative surveys (e.g., alpine/glacier, dense coastal forest, urban/wires, shoreline/water), then do a fast QA cleanup:
 
-| Group | Features |
-|---|---|
-| **Return / Scan** | `ret_num`, `num_ret`, `ret_ratio`, `is_last_ret`, `is_single_ret`, `abs_scan_angle`, `edge_of_flight_line`, `scan_channel` |
-| **Relative Intensity** | `intensity_zero`, `intensity_z_swath` (per `PointSourceId`), `I_ratio_c5/c20`, `I_local_z_c5/c20` |
-| **Optional Riegl Dims** | `reflectance`, `reflectance_local_z_c20`, `amplitude`, `deviation`, `deviation_local_z_c20`, `pulse_width` (`NaN` if absent) |
-| **Elevation / Rough HAG** | `rough_hag` (fresh SMRF), `is_elm_low`, `dz_p05/p50/p95` in `5 m` and `20 m` 2D grid cells |
-| **Cluster & k-NN Density** | `log_cluster_size` (`filters.cluster`), `d_k1`, `d_k5`, `d_k15`, `d_k31`, `d_ratio_31_5`, `d_mean_15`, `n_neighbors_r1`, `n_neighbors_r4` |
-| **Multi-Scale 3D Geometry** | `planarity`, `linearity`, `sphericity`, `verticality`, `surface_variation` at `k = 10` and `k = 32` |
-| **Cross-Swath Overlap** | `cross_swath_d3d` (3D distance to nearest point from a different `PointSourceId` inside 2D overlap) |
+1. Check `outputs/qa_review/<survey_id>_qa_summary.csv` and open the top-ranked `*_qa.laz` files in **CloudCompare** or **QGIS**.
+2. Filter/color by the ExtraBytes scalar field **`NoiseProb >= 0.4`** (and compare against **`OrigClass`**).
+3. Confirm missed low noise as **Class 7** and missed mid-air/high noise (birds, haze, canopy spikes) as **Class 18**; leave false positives (wires, cliff edges, tree tips) in their valid classes.
+4. Save the fully cleaned patches (5–15 diverse patches is usually plenty for LightGBM) into `data/clean_tiles/`.
+
+### Step 5 — Train Stage 2 model (full vertical column: Class 7 + Class 18)
+
+Extract features from your fully cleaned local LAZ tiles (retaining a higher fraction of clean points since the gold dataset is compact), then train in `full` mode:
+
+```bash
+# Extract features from fully cleaned QA tiles
+pixi run sample \
+  --local-glob "data/clean_tiles/*.laz" \
+  --clean-keep-frac 0.5 \
+  --out-dir data/clean_patches
+
+# Train full-column Class 7 + Class 18 classifier
+pixi run train \
+  --patches-dir data/clean_patches \
+  --mode full \
+  --n-splits 5 \
+  --out-dir models/stage2_full
+```
+
+If needed, run one more active-learning round (`Step 4 -> Step 5`) using `models/stage2_full/model.joblib` to catch any remaining edge cases (e.g., powerlines or steep rock faces).
+
+### Step 6 — Run inference in production
+
+**Safe QA mode (adds `NoiseProb` ExtraBytes, leaves `Classification` untouched):**
+
+```bash
+pixi run predict \
+  --model models/stage2_full/model.joblib \
+  --input path/to/raw_tile.laz \
+  --output outputs/raw_tile_scored.laz
+```
+
+**Auto-labelling mode (assigns Class 7 where `RoughHAG <= 0` and Class 18 where `RoughHAG > 0` for `NoiseProb >= threshold`):**
+
+```bash
+pixi run predict \
+  --model models/stage2_full/model.joblib \
+  --input path/to/raw_tile.laz \
+  --output outputs/raw_tile_classified.laz \
+  --threshold 0.75
+```
+
+**Score a bounding box directly from a remote STAC COPC:**
+
+```bash
+pixi run predict \
+  --model models/stage2_full/model.joblib \
+  --survey-id 26_4061_02 \
+  --bounds 510000 5541000 510250 5541250 \
+  --buffer 20 \
+  --output outputs/26_4061_02_patch_scored.laz
+```
+
+> **Threshold tuning:** Start with `best_f1_threshold` from `metrics.json`, then raise it (e.g., `0.75–0.90`) if you want ultra-low false positives on sparse features like powerlines, or lower it (e.g., `0.35–0.50`) when generating candidates for human QA review.
+
+---
+
+## Feature Set Summary (49 Features)
+
+| Group | Features | Notes |
+|---|---|---|
+| **Return / Scan** | `ret_num`, `num_ret`, `ret_ratio`, `is_last_ret`, `is_single_ret`, `abs_scan_angle`, `edge_of_flight_line`, `scan_channel` | Captures multi-return anomalies and swath-edge noise |
+| **Relative Intensity** | `intensity_zero`, `intensity_z_swath`, `I_ratio_c5`, `I_local_z_c5`, `I_ratio_c20`, `I_local_z_c20` | Calibration-free: robust z-score per `PointSourceId` and local 2D cell ratios |
+| **Optional Riegl Dims** | `reflectance`, `reflectance_local_z_c20`, `amplitude`, `amplitude_local_z_c20`, `deviation`, `deviation_local_z_c20`, `pulse_width` | Auto-detected; `NaN` when absent (native LightGBM split handling) |
+| **Elevation / Rough HAG** | `rough_hag`, `is_elm_low`, `dz_p05_c5/c20`, `dz_p50_c5/c20`, `dz_p95_c5/c20` | Fresh SMRF HAG + 2D grid elevation quantiles resilient to Class 7 pits |
+| **Cluster & k-NN Density** | `log_cluster_size`, `d_k1`, `d_k5`, `d_k15`, `d_k31`, `d_ratio_31_5`, `d_mean_15`, `n_neighbors_r1`, `n_neighbors_r4` | Exposes both isolated outliers and detached noise blobs (birds, fog, multipath) |
+| **Multi-Scale 3D Geometry** | `planarity`, `linearity`, `sphericity`, `verticality`, `surface_variation` at `k = 10` and `k = 32` | Vectorized covariance eigenvalues separating wires/roofs from scattered noise |
+| **Cross-Swath Overlap** | `cross_swath_d3d` | 3D distance to nearest point from a *different* `PointSourceId` inside 2D overlap (`NaN` outside overlap) |
+
+---
+
+## Repository Layout
+
+```text
+├── pyproject.toml                  # Pixi workspace (libpdal-core, python-pdal, lightgbm, laspy)
+├── pixi.lock                       # Locked dependencies for linux-64 and osx-arm64
+├── src/lidar_noise/
+│   ├── stac.py                     # STAC discovery & interior polygon patch sampling
+│   ├── features.py                 # PDAL pre-pass & 49-feature extractor
+│   ├── dataset.py                  # Buffered COPC/LAZ -> Parquet shard builder
+│   ├── model.py                    # LightGBM GroupKFold training & threshold calibration
+│   └── inference.py                # Local/remote scoring & NoiseProb ExtraBytes LAZ export
+├── scripts/
+│   ├── 01_list_stac_copcs.py       # List 2024+ COPCs in Hakai STAC
+│   ├── 02_sample_patches.py        # Stream COPC patches (or local LAZ) -> Parquet features
+│   ├── 03_train.py                 # Train Stage 1 (ground-band) or Stage 2 (full) model
+│   ├── 04_predict.py               # Score local LAZ/COPC or remote STAC bbox
+│   └── 05_active_learning_qa.py    # Export high-prob unflagged noise clips for QA review
+└── tests/
+    └── test_features.py            # Synthetic feature, PDAL, LightGBM, and laspy tests
+```
+
+## Development
+
+```bash
+pixi run test   # Run pytest suite
+pixi run lint   # Run ruff linter
+```
