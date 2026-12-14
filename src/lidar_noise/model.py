@@ -42,6 +42,7 @@ class TrainConfig:
     n_estimators: int = 1500
     early_stopping_rounds: int = 50
     scale_pos_weight: float = 1.0
+    balance_surveys: bool = True
     max_delta_step: float = 1.0
     reg_lambda: float = 5.0
     n_jobs: int | None = None
@@ -137,6 +138,29 @@ def _best_f1_threshold(y_true: np.ndarray, probs: np.ndarray) -> tuple[float, fl
         float(precisions[best_idx]),
         float(recalls[best_idx]),
     )
+
+
+def _survey_balanced_weights(
+    y_tr: np.ndarray, groups_tr: np.ndarray, clip_min: float = 0.05, clip_max: float = 5.0
+) -> np.ndarray:
+    """Inverse-survey-frequency weights for positive points so one noisy flight can't dominate."""
+    w = np.ones(len(y_tr), dtype=np.float32)
+    pos_mask = y_tr == 1
+    if not np.any(pos_mask):
+        return w
+
+    pos_groups = groups_tr[pos_mask]
+    uniq, counts = np.unique(pos_groups, return_counts=True)
+    if len(uniq) <= 1:
+        return w
+
+    med = float(np.median(counts))
+    raw_scale = {g: float(np.clip(med / c, clip_min, clip_max)) for g, c in zip(uniq, counts)}
+    pos_w = np.array([raw_scale[g] for g in pos_groups], dtype=np.float64)
+    # Normalize so total positive weight equals n_pos (keeps base rate & calibration intact)
+    pos_w *= float(pos_mask.sum()) / float(pos_w.sum())
+    w[pos_mask] = pos_w.astype(np.float32)
+    return w
 
 
 def train_noise_classifier(
@@ -246,6 +270,8 @@ def train_noise_classifier(
                 callbacks.append(_progress_cb)
             if callbacks:
                 fit_kwargs["callbacks"] = callbacks
+            if config.balance_surveys:
+                fit_kwargs["sample_weight"] = _survey_balanced_weights(y_tr, groups[tr_idx])
 
             model = lgb.LGBMClassifier(**fold_params)
             model.fit(X.iloc[tr_idx], y_tr, **fit_kwargs)
@@ -290,6 +316,9 @@ def train_noise_classifier(
     roc_auc = float(roc_auc_score(y_eval, oof_eval))
     best_thr, best_f1, best_prec, best_rec = _best_f1_threshold(y_eval, oof_eval)
 
+    valid_pr = [r["pr_auc"] for r in fold_reports if np.isfinite(r["pr_auc"])]
+    valid_roc = [r["roc_auc"] for r in fold_reports if np.isfinite(r["roc_auc"])]
+
     metrics = {
         "n_samples": float(len(y)),
         "n_pos": float(n_pos),
@@ -297,6 +326,8 @@ def train_noise_classifier(
         "n_surveys": float(n_unique_groups),
         "n_surveys_with_pos": float(n_pos_groups),
         "n_folds": float(len(models)),
+        "mean_fold_pr_auc": float(np.mean(valid_pr)) if valid_pr else float("nan"),
+        "mean_fold_roc_auc": float(np.mean(valid_roc)) if valid_roc else float("nan"),
         "oof_pr_auc": pr_auc,
         "oof_roc_auc": roc_auc,
         "best_f1_threshold": best_thr,

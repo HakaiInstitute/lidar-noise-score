@@ -10,8 +10,13 @@ import pandas as pd
 
 from lidar_noise.features import FEATURE_COLUMNS, core_mask, extract_features, read_and_prepass
 from lidar_noise.inference import score_source
-from lidar_noise.model import NoiseModelBundle, TrainConfig, train_noise_classifier
-from lidar_noise.stac import SurveyCOPC, sample_interior_patches
+from lidar_noise.model import (
+    NoiseModelBundle,
+    TrainConfig,
+    _survey_balanced_weights,
+    train_noise_classifier,
+)
+from lidar_noise.stac import SurveyCOPC, sample_interior_patches, sample_noise_targeted_patches
 
 
 def _make_synthetic_cloud(
@@ -154,6 +159,25 @@ def test_sample_interior_patches_respects_polygon():
     for p in patches:
         assert p.core[2] - p.core[0] == 100.0
         assert p.buffered[0] == p.core[0] - 20.0
+
+    # Noise-targeted sampling should center 75% (3/4) on noise hotspots + 1 background patch
+    hotspots = np.array([[200.0, 200.0], [500.0, 500.0], [800.0, 800.0]], dtype=np.float64)
+    t_patches = sample_noise_targeted_patches(
+        survey, noise_xy=hotspots, n_patches=4, noise_patch_frac=0.75, patch_size=100.0, buffer=20.0
+    )
+    assert len(t_patches) == 4
+    assert sum(p.targeted for p in t_patches) == 3
+    assert sum(not p.targeted for p in t_patches) == 1
+
+
+def test_survey_balanced_weights_preserves_total_positive_mass():
+    y = np.array([0] * 100 + [1] * 200 + [1] * 10, dtype=np.int32)
+    groups = np.array(["s1"] * 50 + ["s2"] * 50 + ["s1"] * 200 + ["s2"] * 10)
+    w = _survey_balanced_weights(y, groups)
+    assert np.allclose(w[y == 0], 1.0)
+    assert np.isclose(w[y == 1].sum(), y.sum(), rtol=1e-4)
+    # Rare survey positives should get higher per-point weight than dominant survey positives
+    assert w[(y == 1) & (groups == "s2")].mean() > w[(y == 1) & (groups == "s1")].mean()
 
 
 def test_train_and_reload_ground_band_and_full(tmp_path: Path):

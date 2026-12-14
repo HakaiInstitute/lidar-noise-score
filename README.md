@@ -48,7 +48,7 @@ This prints a summary table of surveys with file size, point count, CRS, and ava
 
 ### Step 2 — Sample buffered COPC patches & extract features
 
-Stream buffered interior patches spread evenly across 2024+ surveys, run the PDAL pre-pass, compute all 49 features, drop the 20 m edge buffer, retain **100% of noise points + hard negatives** (below-ground / sparse clean points) + a 20% random subsample of easy clean points, and save one Parquet shard per patch:
+By default (`--prioritize-noise`), sampling first runs a fast **coarse COPC octree probe** (`--probe-resolution 50.0`, cached in `<out-dir>/noise_probe.csv` + `noise_hotspots.npz`) to rank surveys by noise count/rate, then places **75% of each survey's patches around detected noise hotspots** and **25% randomly** for clean terrain negatives. Pass `--no-prioritize-noise` for uniform random sampling.
 
 ```bash
 pixi run sample \
@@ -57,7 +57,7 @@ pixi run sample \
   --patches-per-survey 6 \
   --patch-size 150 \
   --buffer 20 \
-  --clean-keep-frac 0.2 \
+  --clean-keep-frac 0.1 \
   --out-dir data/patches_2024plus
 ```
 
