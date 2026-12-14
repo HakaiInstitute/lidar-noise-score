@@ -12,6 +12,15 @@ import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from sklearn.metrics import average_precision_score, f1_score, precision_recall_curve, roc_auc_score
 from sklearn.model_selection import StratifiedGroupKFold
 
@@ -62,12 +71,26 @@ class NoiseModelBundle:
         return bundle
 
 
-def load_patches_dataframe(patches_dir: Path) -> pd.DataFrame:
+def load_patches_dataframe(patches_dir: Path, show_progress: bool = False) -> pd.DataFrame:
     files = sorted(patches_dir.glob("*.parquet"))
     files = [f for f in files if f.name != "manifest.parquet"]
     if not files:
         raise FileNotFoundError(f"No feature Parquet shards found in {patches_dir}")
-    dfs = [pd.read_parquet(f) for f in files]
+    if not show_progress:
+        return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+
+    dfs = []
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+    ) as progress:
+        task = progress.add_task("Loading Parquet shards", total=len(files))
+        for f in files:
+            dfs.append(pd.read_parquet(f))
+            progress.advance(task)
     return pd.concat(dfs, ignore_index=True)
 
 
@@ -118,6 +141,7 @@ def train_noise_classifier(
     df: pd.DataFrame,
     config: TrainConfig,
     out_dir: Path | None = None,
+    show_progress: bool = False,
 ) -> tuple[NoiseModelBundle, pd.DataFrame]:
     """Train a LightGBM ensemble with survey-grouped cross-validation."""
     X, y, groups = prepare_labels_and_mask(df, config)
@@ -160,50 +184,94 @@ def train_noise_classifier(
         "verbose": -1,
     }
 
-    for fold, (tr_idx, va_idx) in enumerate(sgkf.split(X, y, groups=groups)):
-        y_tr, y_va = y[tr_idx], y[va_idx]
-        if y_tr.sum() == 0:
-            continue
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TextColumn("{task.fields[status]}"),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        disable=not show_progress,
+    )
 
-        fold_params = dict(params)
-        fit_kwargs: dict = {}
-        if y_va.sum() > 0:
-            if "eval_X" in inspect.signature(lgb.LGBMClassifier.fit).parameters:
-                fit_kwargs["eval_X"] = X.iloc[va_idx]
-                fit_kwargs["eval_y"] = y_va
+    with progress:
+        for fold, (tr_idx, va_idx) in enumerate(sgkf.split(X, y, groups=groups)):
+            y_tr, y_va = y[tr_idx], y[va_idx]
+            if y_tr.sum() == 0:
+                continue
+
+            fold_params = dict(params)
+            callbacks: list = []
+            fit_kwargs: dict = {}
+            if y_va.sum() > 0:
+                if "eval_X" in inspect.signature(lgb.LGBMClassifier.fit).parameters:
+                    fit_kwargs["eval_X"] = X.iloc[va_idx]
+                    fit_kwargs["eval_y"] = y_va
+                else:
+                    fit_kwargs["eval_set"] = [(X.iloc[va_idx], y_va)]
+                callbacks.append(
+                    lgb.early_stopping(config.early_stopping_rounds, verbose=False)
+                )
             else:
-                fit_kwargs["eval_set"] = [(X.iloc[va_idx], y_va)]
-            fit_kwargs["callbacks"] = [
-                lgb.early_stopping(config.early_stopping_rounds, verbose=False)
-            ]
-        else:
-            # Cap trees if a validation fold has zero positives so it cannot overfit unstopped
-            fold_params["n_estimators"] = min(config.n_estimators, 300)
+                # Cap trees if a validation fold has zero positives so it cannot overfit unstopped
+                fold_params["n_estimators"] = min(config.n_estimators, 300)
 
-        model = lgb.LGBMClassifier(**fold_params)
-        model.fit(X.iloc[tr_idx], y_tr, **fit_kwargs)
-        va_probs = model.predict_proba(X.iloc[va_idx])[:, 1]
-        oof[va_idx] = va_probs
-        oof_covered[va_idx] = True
-        importances += model.booster_.feature_importance(importance_type="gain")
-        models.append(model)
+            max_trees = int(fold_params["n_estimators"])
+            fold_task = progress.add_task(
+                f"Fold {fold + 1}/{n_splits} (val_pos={int(y_va.sum()):,})",
+                total=max_trees,
+                status="",
+            )
 
-        fold_pr = float(average_precision_score(y_va, va_probs)) if y_va.sum() > 0 else float("nan")
-        fold_roc = (
-            float(roc_auc_score(y_va, va_probs))
-            if (y_va.sum() > 0 and y_va.sum() < len(y_va))
-            else float("nan")
-        )
-        fold_reports.append(
-            {
-                "fold": float(fold),
-                "n_val": float(len(y_va)),
-                "n_val_pos": float(y_va.sum()),
-                "best_iter": float(model.best_iteration_ or fold_params["n_estimators"]),
-                "pr_auc": fold_pr,
-                "roc_auc": fold_roc,
-            }
-        )
+            def _progress_cb(
+                env: lgb.callback.CallbackEnv,
+                _task_id=fold_task,
+            ) -> None:
+                status = ""
+                if env.evaluation_result_list:
+                    _, metric_name, val, _ = env.evaluation_result_list[0]
+                    status = f"[cyan]{metric_name}={val:.4f}[/cyan]"
+                progress.update(_task_id, completed=env.iteration + 1, status=status)
+
+            if show_progress:
+                callbacks.append(_progress_cb)
+            if callbacks:
+                fit_kwargs["callbacks"] = callbacks
+
+            model = lgb.LGBMClassifier(**fold_params)
+            model.fit(X.iloc[tr_idx], y_tr, **fit_kwargs)
+            va_probs = model.predict_proba(X.iloc[va_idx])[:, 1]
+            oof[va_idx] = va_probs
+            oof_covered[va_idx] = True
+            importances += model.booster_.feature_importance(importance_type="gain")
+            models.append(model)
+
+            fold_pr = (
+                float(average_precision_score(y_va, va_probs)) if y_va.sum() > 0 else float("nan")
+            )
+            fold_roc = (
+                float(roc_auc_score(y_va, va_probs))
+                if (y_va.sum() > 0 and y_va.sum() < len(y_va))
+                else float("nan")
+            )
+            best_iter = int(model.best_iteration_ or max_trees)
+            done_status = (
+                f"[green]done[/green] best={best_iter} PR={fold_pr:.4f} ROC={fold_roc:.4f}"
+                if np.isfinite(fold_pr)
+                else f"[green]done[/green] iter={best_iter} (no val pos)"
+            )
+            progress.update(fold_task, total=best_iter, completed=best_iter, status=done_status)
+            fold_reports.append(
+                {
+                    "fold": float(fold),
+                    "n_val": float(len(y_va)),
+                    "n_val_pos": float(y_va.sum()),
+                    "best_iter": float(best_iter),
+                    "pr_auc": fold_pr,
+                    "roc_auc": fold_roc,
+                }
+            )
 
     if not models:
         raise RuntimeError("No folds were trained—check label distribution across surveys.")

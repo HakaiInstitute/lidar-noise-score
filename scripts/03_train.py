@@ -39,7 +39,7 @@ def main(
     out_dir: Path,
     seed: int,
 ) -> None:
-    df = load_patches_dataframe(patches_dir)
+    df = load_patches_dataframe(patches_dir, show_progress=True)
     console.print(f"Loaded [bold]{len(df):,}[/bold] points from {patches_dir}")
 
     cfg = TrainConfig(
@@ -50,7 +50,7 @@ def main(
         scale_pos_weight=scale_pos_weight,
         seed=seed,
     )
-    bundle, imp_df = train_noise_classifier(df, config=cfg, out_dir=out_dir)
+    bundle, imp_df = train_noise_classifier(df, config=cfg, out_dir=out_dir, show_progress=True)
 
     console.print(f"\n[bold green]Saved model bundle to {out_dir / 'model.joblib'}[/bold green]")
     for k, v in bundle.metrics.items():
