@@ -47,7 +47,7 @@ platforms = ["osx-arm64", "linux-64"]
 
 [tool.pixi.dependencies]
 python = ">=3.11,<3.13"
-pdal = ">=2.7"
+libpdal-core = ">=2.7"
 python-pdal = ">=3.4"
 numpy = ">=1.26,<2.3"
 scipy = ">=1.13"
@@ -67,9 +67,6 @@ ruff = ">=0.8"
 [tool.pixi.pypi-dependencies]
 lidar-noise-ml = { path = ".", editable = true }
 laspy = { version = ">=2.5", extras = ["lazrs"] }
-
-[tool.pixi.activation.env]
-PDAL_DRIVER_PATH = "/nonexistent"
 
 [tool.pixi.tasks]
 test = "pytest"
