@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Sequence
 
 import numpy as np
@@ -107,6 +108,9 @@ def read_and_prepass(
     before running ``filters.elm``, ``filters.smrf``, and ``filters.hag_nn`` so training
     and inference compute identical features without label leakage.
     """
+    # Avoid scanning optional external PDAL plugins (e.g. HDF/IceBridge) that can emit
+    # noisy dlopen errors on conda-forge HDF5 ABI mismatches; all stages used here are built-in.
+    os.environ.setdefault("PDAL_DRIVER_PATH", "/nonexistent")
     import pdal
 
     is_copc = _is_copc_source(source)

@@ -68,6 +68,9 @@ ruff = ">=0.8"
 lidar-noise-ml = { path = ".", editable = true }
 laspy = { version = ">=2.5", extras = ["lazrs"] }
 
+[tool.pixi.activation.env]
+PDAL_DRIVER_PATH = "/nonexistent"
+
 [tool.pixi.tasks]
 test = "pytest"
 lint = "ruff check src scripts tests"
