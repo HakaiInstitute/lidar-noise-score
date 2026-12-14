@@ -26,6 +26,7 @@ console = Console()
 @click.option("--hag-max", type=float, default=1.5, show_default=True, help="Max rough HAG (m) in ground-band mode.")
 @click.option("--include-withheld", is_flag=True, help="Treat LAS Withheld bit as noise.")
 @click.option("--n-splits", type=int, default=5, show_default=True)
+@click.option("--scale-pos-weight", type=float, default=1.0, show_default=True, help="Keep at 1.0 for calibrated probabilities; threshold tunes precision/recall.")
 @click.option("--out-dir", type=click.Path(path_type=Path), default=Path("models/lgbm_noise"), show_default=True)
 @click.option("--seed", type=int, default=42, show_default=True)
 def main(
@@ -34,6 +35,7 @@ def main(
     hag_max: float,
     include_withheld: bool,
     n_splits: int,
+    scale_pos_weight: float,
     out_dir: Path,
     seed: int,
 ) -> None:
@@ -45,6 +47,7 @@ def main(
         hag_max=hag_max,
         include_withheld_as_noise=include_withheld,
         n_splits=n_splits,
+        scale_pos_weight=scale_pos_weight,
         seed=seed,
     )
     bundle, imp_df = train_noise_classifier(df, config=cfg, out_dir=out_dir)
@@ -52,6 +55,25 @@ def main(
     console.print(f"\n[bold green]Saved model bundle to {out_dir / 'model.joblib'}[/bold green]")
     for k, v in bundle.metrics.items():
         console.print(f"  {k}: {v:.4f}" if isinstance(v, float) and v < 100 else f"  {k}: {v:,.1f}")
+
+    fold_csv = out_dir / "fold_metrics.csv"
+    if fold_csv.exists():
+        import pandas as pd
+
+        fdf = pd.read_csv(fold_csv)
+        ftable = Table(title="Per-Fold CV Metrics (StratifiedGroupKFold)")
+        for col in ("Fold", "Val Points", "Val Pos", "Best Iter", "PR-AUC", "ROC-AUC"):
+            ftable.add_column(col, justify="right")
+        for _, r in fdf.iterrows():
+            ftable.add_row(
+                f"{int(r['fold'])}",
+                f"{int(r['n_val']):,}",
+                f"{int(r['n_val_pos']):,}",
+                f"{int(r['best_iter'])}",
+                f"{r['pr_auc']:.4f}" if pd.notna(r["pr_auc"]) else "-",
+                f"{r['roc_auc']:.4f}" if pd.notna(r["roc_auc"]) else "-",
+            )
+        console.print(ftable)
 
     table = Table(title="Top 15 Features by Gain")
     table.add_column("Feature")

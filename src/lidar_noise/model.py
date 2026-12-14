@@ -13,7 +13,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score, f1_score, precision_recall_curve, roc_auc_score
-from sklearn.model_selection import GroupKFold
+from sklearn.model_selection import StratifiedGroupKFold
 
 from lidar_noise.features import FEATURE_COLUMNS
 
@@ -31,7 +31,9 @@ class TrainConfig:
     min_child_samples: int = 100
     n_estimators: int = 1500
     early_stopping_rounds: int = 50
-    max_scale_pos_weight: float = 50.0
+    scale_pos_weight: float = 1.0
+    max_delta_step: float = 1.0
+    reg_lambda: float = 5.0
     seed: int = 42
 
 
@@ -125,17 +127,19 @@ def train_noise_classifier(
         raise ValueError(f"Need both positive and negative samples; got pos={n_pos}, neg={n_neg}")
 
     n_unique_groups = len(np.unique(groups))
+    n_pos_groups = len(np.unique(groups[y == 1]))
     n_splits = min(config.n_splits, n_unique_groups)
     if n_splits < 2:
         raise ValueError(
             f"Need at least 2 distinct surveys/tiles for GroupKFold; found {n_unique_groups}."
         )
 
-    spw = min(float(np.sqrt(n_neg / max(n_pos, 1))), config.max_scale_pos_weight)
-    gkf = GroupKFold(n_splits=n_splits)
+    sgkf = StratifiedGroupKFold(n_splits=n_splits)
 
     oof = np.zeros(len(y), dtype=np.float32)
+    oof_covered = np.zeros(len(y), dtype=bool)
     models: list[lgb.LGBMClassifier] = []
+    fold_reports: list[dict[str, float]] = []
     importances = np.zeros(len(FEATURE_COLUMNS), dtype=np.float64)
 
     params = {
@@ -147,23 +151,24 @@ def train_noise_classifier(
         "subsample": 0.8,
         "subsample_freq": 1,
         "colsample_bytree": 0.8,
-        "scale_pos_weight": spw,
+        "scale_pos_weight": config.scale_pos_weight,
+        "max_delta_step": config.max_delta_step,
+        "reg_lambda": config.reg_lambda,
         "n_estimators": config.n_estimators,
         "random_state": config.seed,
         "n_jobs": -1,
         "verbose": -1,
     }
 
-    for fold, (tr_idx, va_idx) in enumerate(gkf.split(X, y, groups=groups)):
-        # Guard against a fold whose validation surveys contain zero noise points
+    for fold, (tr_idx, va_idx) in enumerate(sgkf.split(X, y, groups=groups)):
         y_tr, y_va = y[tr_idx], y[va_idx]
         if y_tr.sum() == 0:
             continue
 
-        model = lgb.LGBMClassifier(**params)
+        fold_params = dict(params)
         fit_kwargs: dict = {}
         if y_va.sum() > 0:
-            if "eval_X" in inspect.signature(model.fit).parameters:
+            if "eval_X" in inspect.signature(lgb.LGBMClassifier.fit).parameters:
                 fit_kwargs["eval_X"] = X.iloc[va_idx]
                 fit_kwargs["eval_y"] = y_va
             else:
@@ -171,23 +176,50 @@ def train_noise_classifier(
             fit_kwargs["callbacks"] = [
                 lgb.early_stopping(config.early_stopping_rounds, verbose=False)
             ]
+        else:
+            # Cap trees if a validation fold has zero positives so it cannot overfit unstopped
+            fold_params["n_estimators"] = min(config.n_estimators, 300)
+
+        model = lgb.LGBMClassifier(**fold_params)
         model.fit(X.iloc[tr_idx], y_tr, **fit_kwargs)
-        oof[va_idx] = model.predict_proba(X.iloc[va_idx])[:, 1]
+        va_probs = model.predict_proba(X.iloc[va_idx])[:, 1]
+        oof[va_idx] = va_probs
+        oof_covered[va_idx] = True
         importances += model.booster_.feature_importance(importance_type="gain")
         models.append(model)
+
+        fold_pr = float(average_precision_score(y_va, va_probs)) if y_va.sum() > 0 else float("nan")
+        fold_roc = (
+            float(roc_auc_score(y_va, va_probs))
+            if (y_va.sum() > 0 and y_va.sum() < len(y_va))
+            else float("nan")
+        )
+        fold_reports.append(
+            {
+                "fold": float(fold),
+                "n_val": float(len(y_va)),
+                "n_val_pos": float(y_va.sum()),
+                "best_iter": float(model.best_iteration_ or fold_params["n_estimators"]),
+                "pr_auc": fold_pr,
+                "roc_auc": fold_roc,
+            }
+        )
 
     if not models:
         raise RuntimeError("No folds were trained—check label distribution across surveys.")
 
-    pr_auc = float(average_precision_score(y, oof))
-    roc_auc = float(roc_auc_score(y, oof))
-    best_thr, best_f1, best_prec, best_rec = _best_f1_threshold(y, oof)
+    y_eval = y[oof_covered]
+    oof_eval = oof[oof_covered]
+    pr_auc = float(average_precision_score(y_eval, oof_eval))
+    roc_auc = float(roc_auc_score(y_eval, oof_eval))
+    best_thr, best_f1, best_prec, best_rec = _best_f1_threshold(y_eval, oof_eval)
 
     metrics = {
         "n_samples": float(len(y)),
         "n_pos": float(n_pos),
         "n_neg": float(n_neg),
         "n_surveys": float(n_unique_groups),
+        "n_surveys_with_pos": float(n_pos_groups),
         "n_folds": float(len(models)),
         "oof_pr_auc": pr_auc,
         "oof_roc_auc": roc_auc,
@@ -195,7 +227,7 @@ def train_noise_classifier(
         "best_f1": best_f1,
         "best_precision": best_prec,
         "best_recall": best_rec,
-        "f1_at_0.5": float(f1_score(y, (oof >= 0.5).astype(int), zero_division=0)),
+        "f1_at_0.5": float(f1_score(y_eval, (oof_eval >= 0.5).astype(int), zero_division=0)),
     }
 
     imp_df = (
@@ -216,7 +248,10 @@ def train_noise_classifier(
         out_dir.mkdir(parents=True, exist_ok=True)
         bundle.save(out_dir / "model.joblib")
         imp_df.to_csv(out_dir / "feature_importances.csv", index=False)
+        pd.DataFrame(fold_reports).to_csv(out_dir / "fold_metrics.csv", index=False)
         with open(out_dir / "metrics.json", "w") as f:
-            json.dump({"config": asdict(config), "metrics": metrics}, f, indent=2)
+            json.dump(
+                {"config": asdict(config), "metrics": metrics, "folds": fold_reports}, f, indent=2
+            )
 
     return bundle, imp_df
