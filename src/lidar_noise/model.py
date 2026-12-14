@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -43,6 +44,7 @@ class TrainConfig:
     scale_pos_weight: float = 1.0
     max_delta_step: float = 1.0
     reg_lambda: float = 5.0
+    n_jobs: int | None = None
     seed: int = 42
 
 
@@ -166,6 +168,11 @@ def train_noise_classifier(
     fold_reports: list[dict[str, float]] = []
     importances = np.zeros(len(FEATURE_COLUMNS), dtype=np.float64)
 
+    # Cap default threads at 16: with 49 features, LightGBM's n_jobs=-1 ignores
+    # OMP_NUM_THREADS and spawns threads for all logical CPUs, causing severe
+    # OpenMP/NUMA thrashing on large multi-socket Linux servers.
+    effective_n_jobs = config.n_jobs if config.n_jobs is not None else min(os.cpu_count() or 8, 16)
+
     params = {
         "objective": "binary",
         "metric": "average_precision",
@@ -178,9 +185,10 @@ def train_noise_classifier(
         "scale_pos_weight": config.scale_pos_weight,
         "max_delta_step": config.max_delta_step,
         "reg_lambda": config.reg_lambda,
+        "force_col_wise": True,
         "n_estimators": config.n_estimators,
         "random_state": config.seed,
-        "n_jobs": -1,
+        "n_jobs": effective_n_jobs,
         "verbose": -1,
     }
 
