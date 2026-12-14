@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -162,7 +163,11 @@ def train_noise_classifier(
         model = lgb.LGBMClassifier(**params)
         fit_kwargs: dict = {}
         if y_va.sum() > 0:
-            fit_kwargs["eval_set"] = [(X.iloc[va_idx], y_va)]
+            if "eval_X" in inspect.signature(model.fit).parameters:
+                fit_kwargs["eval_X"] = X.iloc[va_idx]
+                fit_kwargs["eval_y"] = y_va
+            else:
+                fit_kwargs["eval_set"] = [(X.iloc[va_idx], y_va)]
             fit_kwargs["callbacks"] = [
                 lgb.early_stopping(config.early_stopping_rounds, verbose=False)
             ]
