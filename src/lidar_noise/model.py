@@ -43,6 +43,8 @@ class TrainConfig:
     early_stopping_rounds: int = 50
     scale_pos_weight: float = 1.0
     balance_surveys: bool = True
+    max_pos_per_survey: int | None = 10_000
+    colsample_bytree: float = 0.6
     max_delta_step: float = 1.0
     reg_lambda: float = 5.0
     n_jobs: int | None = None
@@ -122,6 +124,24 @@ def prepare_labels_and_mask(
     sub = df.loc[keep].reset_index(drop=True)
     y = is_noise[keep].astype(np.int32)
     groups = sub["survey_id"].astype(str).to_numpy()
+
+    # Cap extreme positive counts from a single survey (e.g. a 27%-noise fog/water flight)
+    # so fold base rates stay calibrated and no single flight dominates OOF metrics.
+    if config.max_pos_per_survey and config.max_pos_per_survey > 0:
+        rng = np.random.default_rng(config.seed)
+        retain = np.ones(len(sub), dtype=bool)
+        for sid in np.unique(groups):
+            pos_idx = np.flatnonzero((groups == sid) & (y == 1))
+            if len(pos_idx) > config.max_pos_per_survey:
+                drop_idx = rng.choice(
+                    pos_idx, size=len(pos_idx) - config.max_pos_per_survey, replace=False
+                )
+                retain[drop_idx] = False
+        if not np.all(retain):
+            sub = sub.loc[retain].reset_index(drop=True)
+            y = y[retain]
+            groups = groups[retain]
+
     X = sub.reindex(columns=list(FEATURE_COLUMNS))
     return X, y, groups
 
@@ -205,7 +225,7 @@ def train_noise_classifier(
         "min_child_samples": config.min_child_samples,
         "subsample": 0.8,
         "subsample_freq": 1,
-        "colsample_bytree": 0.8,
+        "colsample_bytree": config.colsample_bytree,
         "scale_pos_weight": config.scale_pos_weight,
         "max_delta_step": config.max_delta_step,
         "reg_lambda": config.reg_lambda,

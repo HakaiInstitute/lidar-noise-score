@@ -31,6 +31,7 @@ console = Console()
 @click.option("--early-stopping", type=int, default=50, show_default=True)
 @click.option("--scale-pos-weight", type=float, default=1.0, show_default=True, help="Keep at 1.0 for calibrated probabilities; threshold tunes precision/recall.")
 @click.option("--balance-surveys/--no-balance-surveys", default=True, show_default=True, help="Weight positive samples inversely by per-survey positive count so one noisy survey cannot dominate.")
+@click.option("--max-pos-per-survey", type=int, default=10000, show_default=True, help="Cap positives per survey to keep fold base rates calibrated (0 = no cap).")
 @click.option("--out-dir", type=click.Path(path_type=Path), default=Path("models/lgbm_noise"), show_default=True)
 @click.option("--seed", type=int, default=42, show_default=True)
 def main(
@@ -44,6 +45,7 @@ def main(
     early_stopping: int,
     scale_pos_weight: float,
     balance_surveys: bool,
+    max_pos_per_survey: int,
     out_dir: Path,
     seed: int,
 ) -> None:
@@ -66,6 +68,7 @@ def main(
         early_stopping_rounds=early_stopping,
         scale_pos_weight=scale_pos_weight,
         balance_surveys=balance_surveys,
+        max_pos_per_survey=max_pos_per_survey or None,
         seed=seed,
     )
     bundle, imp_df = train_noise_classifier(df, config=cfg, out_dir=out_dir, show_progress=True)
