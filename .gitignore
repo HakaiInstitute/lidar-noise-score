@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.pixi/
+dist/
+build/
+
+# Data, models, and outputs
+data/
+models/
+outputs/
+*.laz
+*.las
+*.copc.laz
+*.parquet
+*.joblib
+*.txt.log
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
