@@ -176,7 +176,9 @@ pixi run predict \
 
 ## Standalone Rust CLI (`lns`) for Team Distribution (Windows / macOS / Linux)
 
-For teammates who don't have Python, Pixi, PDAL, or Docker installed (especially on Windows), the pure-Rust [`rust/`](rust/) crate compiles to a single dependency-free binary **`lns`** (`lns.exe` on Windows) that reads/writes LAS/LAZ tiles directly, buffers touching neighbor tiles automatically (`rstar`), computes all 49 features, and evaluates the exported LightGBM JSON ensemble with `rayon`.
+For teammates who don't have Python, Pixi, PDAL, or Docker installed (especially on Windows), the pure-Rust [`rust/`](rust/README.md) crate compiles to a single dependency-free binary **`lns`** (`lns.exe` on Windows) that reads/writes LAS/LAZ tiles directly, buffers touching neighbor tiles automatically (`rstar`), computes all 49 features, and evaluates the exported LightGBM JSON ensemble with `rayon`.
+
+> **Privacy note:** `rust/Cargo.toml` sets `publish = false`—nothing is published to crates.io. Release binaries and exported `model.json` files are distributed via **private GitHub Releases** (keeping `models/` out of git history) or an internal shared drive.
 
 ### 1. Export your trained model to portable JSON
 
@@ -186,20 +188,20 @@ pixi run export-model \
   --output models/stage1_targeted/model.json
 ```
 
-### 2. Build `lns` (or download from GitHub Actions)
-
-Pushing a version tag (e.g. `git tag v0.1.0 && git push --tags`) or running the **Build CLI Binaries** GitHub Action in `.github/workflows/release-cli.yml` automatically builds standalone binaries for **Windows (`lns-windows-x86_64.exe`)**, **Linux**, and **macOS**.
-
-To build locally:
+### 2. Cut a GitHub Release (builds Windows `.exe`, Linux, and macOS binaries)
 
 ```bash
-cd rust && cargo build --release
-# Binary is at rust/target/release/lns (or lns.exe on Windows)
+git tag v0.1.0
+git push --tags
+# Once the "Build CLI Binaries" Action finishes, attach your exported model to the release:
+gh release upload v0.1.0 models/stage1_targeted/model.json
 ```
+
+Or build locally with `cd rust && cargo build --release`.
 
 ### 3. Team Usage
 
-Give your team `lns.exe` + `model.json`:
+Give your team `lns.exe` + `model.json` (see [rust/README.md](rust/README.md) for full CLI reference):
 
 ```powershell
 # Score a whole folder of tiles (adds float32 NoiseProb ExtraBytes VLR, preserves CRS/Riegl VLRs)
@@ -247,7 +249,14 @@ lns.exe info model.json
 │   ├── 02_sample_patches.py        # Stream COPC patches (or local LAZ) -> Parquet features
 │   ├── 03_train.py                 # Train Stage 1 (ground-band) or Stage 2 (full) model
 │   ├── 04_predict.py               # Score local LAZ/COPC or remote STAC bbox
-│   └── 05_active_learning_qa.py    # Export high-prob unflagged noise clips for QA review
+│   ├── 05_active_learning_qa.py    # Export high-prob unflagged noise clips for QA review
+│   └── 06_export_model.py          # Export model.joblib -> portable LightGBM JSON for `lns`
+├── rust/                           # Standalone pure-Rust `lns` CLI (Windows/macOS/Linux)
+│   ├── README.md                   # End-user CLI guide
+│   ├── Cargo.toml
+│   └── src/                        # LightGBM JSON evaluator, LAS/LAZ ExtraBytes VLR, 49 features, rstar tiling
+├── .github/workflows/
+│   └── release-cli.yml             # Builds Windows/Linux/macOS `lns` binaries on `v*` tags
 └── tests/
     └── test_features.py            # Synthetic feature, PDAL, LightGBM, and laspy tests
 ```

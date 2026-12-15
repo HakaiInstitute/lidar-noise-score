@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Self-contained CLI (`lns`) to score aerial LiDAR LAS/LAZ tiles and write a NoiseProb ExtraBytes VLR."
 license = "MIT"
+publish = false
 
 [[bin]]
 name = "lns"
