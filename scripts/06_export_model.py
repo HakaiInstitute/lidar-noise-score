@@ -51,11 +51,32 @@ def _flatten_tree(root: dict) -> list[list]:
     return nodes
 
 
-def export_bundle_to_json(bundle: NoiseModelBundle, out_path: Path) -> dict:
-    """Serialize LightGBM fold boosters + feature schema to compact format v2 JSON (gzip if .gz)."""
+def export_bundle_to_json(
+    bundle: NoiseModelBundle,
+    out_path: Path,
+    export_mode: str = "auto",
+    max_folds: int | None = None,
+) -> dict:
+    """Serialize LightGBM booster(s) + feature schema to compact format v2 JSON (gzip if .gz)."""
+    refit = getattr(bundle, "refit_model", None)
+    if export_mode == "refit":
+        if refit is None:
+            raise ValueError(
+                "Model bundle has no refit_model; retrain with --refit or use --export-mode ensemble."
+            )
+        selected = [refit]
+    elif export_mode == "auto" and refit is not None:
+        selected = [refit]
+    else:
+        selected = list(bundle.models)
+        if max_folds is not None and max_folds > 0:
+            selected = selected[:max_folds]
+
     folds_compact = []
-    for model in bundle.models:
-        dump = model.booster_.dump_model()
+    for model in selected:
+        best_iter = getattr(model, "best_iteration_", None)
+        num_iter = int(best_iter) if (best_iter is not None and int(best_iter) > 0) else None
+        dump = model.booster_.dump_model(num_iteration=num_iter)
         trees = [_flatten_tree(ti["tree_structure"]) for ti in dump["tree_info"]]
         folds_compact.append(trees)
 
@@ -90,13 +111,28 @@ def export_bundle_to_json(bundle: NoiseModelBundle, out_path: Path) -> dict:
     required=True,
     help="Output path (.json.gz recommended for smallest size, or plain .json).",
 )
-def main(model_path: Path, out_path: Path) -> None:
+@click.option(
+    "--export-mode",
+    type=click.Choice(["auto", "refit", "ensemble"]),
+    default="auto",
+    show_default=True,
+    help="'auto' exports the single full-data refit model if present (4-5x faster inference), else all CV folds.",
+)
+@click.option(
+    "--max-folds",
+    type=int,
+    default=None,
+    help="Optional cap on number of CV folds exported when using ensemble mode.",
+)
+def main(model_path: Path, out_path: Path, export_mode: str, max_folds: int | None) -> None:
     bundle = NoiseModelBundle.load(model_path)
-    payload = export_bundle_to_json(bundle, out_path)
+    payload = export_bundle_to_json(
+        bundle, out_path, export_mode=export_mode, max_folds=max_folds
+    )
     size_kb = out_path.stat().st_size / 1024.0
     n_trees = sum(len(trees) for trees in payload["folds"])
     console.print(
-        f"Exported [bold]{len(payload['folds'])}[/bold] fold models "
+        f"Exported [bold]{len(payload['folds'])}[/bold] booster(s) "
         f"([bold]{n_trees}[/bold] total trees, {size_kb:.1f} KiB) -> [green]{out_path}[/green]"
     )
 

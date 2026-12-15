@@ -191,15 +191,22 @@ def test_train_and_reload_ground_band_and_full(tmp_path: Path):
         frames.append(df)
     full_df = pd.concat(frames, ignore_index=True)
 
-    cfg = TrainConfig(mode="ground-band", n_splits=3, n_estimators=50, min_child_samples=10)
+    cfg = TrainConfig(
+        mode="ground-band", n_splits=3, n_estimators=50, min_child_samples=10, refit_full=True
+    )
     bundle, imp_df = train_noise_classifier(full_df, config=cfg, out_dir=tmp_path / "m1")
     assert bundle.metrics["oof_pr_auc"] > 0.9
+    assert bundle.refit_model is not None
     assert len(imp_df) == len(FEATURE_COLUMNS)
 
     reloaded = NoiseModelBundle.load(tmp_path / "m1" / "model.joblib")
+    assert reloaded.refit_model is not None
     probs = reloaded.predict_proba(full_df)
+    refit_probs = reloaded.predict_proba(full_df, use_refit=True)
     assert probs.shape == (len(full_df),)
+    assert refit_probs.shape == (len(full_df),)
     assert 0.0 <= probs.min() <= probs.max() <= 1.0
+    assert 0.0 <= refit_probs.min() <= refit_probs.max() <= 1.0
 
     # End-to-end PDAL pre-pass + laspy ExtraBytes scoring test on a real LAS file
     in_las = tmp_path / "synthetic.las"

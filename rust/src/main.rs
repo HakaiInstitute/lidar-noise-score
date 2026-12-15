@@ -75,6 +75,19 @@ enum Commands {
         /// Print per-stage timing breakdown for each tile and a batch summary.
         #[arg(long)]
         timings: bool,
+
+        /// Number of tiles to process concurrently (overlaps LAZ I/O and serial phases).
+        #[arg(long, default_value_t = 1)]
+        tile_workers: usize,
+
+        /// Internal spatial sub-tile span in meters for large tiles (0 to disable sub-tiling).
+        #[arg(long, default_value_t = 300.0)]
+        subtile_size: f64,
+
+        /// Optional exact early-exit probability cutoff (e.g. 0.005) to skip remaining trees
+        /// once a point is mathematically guaranteed to stay below this probability.
+        #[arg(long)]
+        early_exit: Option<f32>,
     },
 
     /// Inspect an exported model bundle (.json.gz or .json).
@@ -120,6 +133,9 @@ fn main() -> Result<()> {
             skip_existing,
             quiet,
             timings,
+            tile_workers,
+            subtile_size,
+            early_exit,
         } => {
             let loaded_model = NoiseModel::from_json_path(&model)?;
             let files = discover_las_files(&inputs, recursive)?;
@@ -143,6 +159,9 @@ fn main() -> Result<()> {
                 },
                 quiet,
                 timings,
+                tile_workers: tile_workers.max(1),
+                subtile_size,
+                early_exit_prob: early_exit,
             };
 
             let reports = score_tiles_batch(&files, &out_dir, &loaded_model, &opts)?;

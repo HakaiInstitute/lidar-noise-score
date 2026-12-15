@@ -47,6 +47,7 @@ class TrainConfig:
     colsample_bytree: float = 0.6
     max_delta_step: float = 1.0
     reg_lambda: float = 5.0
+    refit_full: bool = True
     n_jobs: int | None = None
     seed: int = 42
 
@@ -58,9 +59,12 @@ class NoiseModelBundle:
     config: TrainConfig
     recommended_threshold: float
     metrics: dict[str, float]
+    refit_model: lgb.LGBMClassifier | None = None
 
-    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+    def predict_proba(self, X: pd.DataFrame, use_refit: bool = False) -> np.ndarray:
         X_aligned = X.reindex(columns=self.feature_columns)
+        if use_refit and self.refit_model is not None:
+            return self.refit_model.predict_proba(X_aligned)[:, 1].astype(np.float32)
         preds = np.mean([m.predict_proba(X_aligned)[:, 1] for m in self.models], axis=0)
         return preds.astype(np.float32)
 
@@ -330,6 +334,43 @@ def train_noise_classifier(
     if not models:
         raise RuntimeError("No folds were trained—check label distribution across surveys.")
 
+    refit_model: lgb.LGBMClassifier | None = None
+    refit_n_estimators: int | None = None
+    if config.refit_full:
+        best_iters = [int(r["best_iter"]) for r in fold_reports if r.get("best_iter", 0) > 0]
+        refit_n_estimators = (
+            max(1, round(float(np.median(best_iters))))
+            if best_iters
+            else min(config.n_estimators, 300)
+        )
+        refit_params = dict(params)
+        refit_params["n_estimators"] = refit_n_estimators
+        refit_fit_kwargs: dict = {}
+        if config.balance_surveys:
+            refit_fit_kwargs["sample_weight"] = _survey_balanced_weights(y, groups)
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            TimeRemainingColumn(),
+            disable=not show_progress,
+        ) as refit_prog:
+            refit_task = refit_prog.add_task(
+                f"Refit full ({refit_n_estimators} trees on {len(y):,} pts)",
+                total=refit_n_estimators,
+            )
+
+            def _refit_cb(env: lgb.callback.CallbackEnv, _tid=refit_task) -> None:
+                refit_prog.update(_tid, completed=env.iteration + 1)
+
+            if show_progress:
+                refit_fit_kwargs["callbacks"] = [_refit_cb]
+            refit_model = lgb.LGBMClassifier(**refit_params)
+            refit_model.fit(X, y, **refit_fit_kwargs)
+
     y_eval = y[oof_covered]
     oof_eval = oof[oof_covered]
     pr_auc = float(average_precision_score(y_eval, oof_eval))
@@ -356,6 +397,8 @@ def train_noise_classifier(
         "best_recall": best_rec,
         "f1_at_0.5": float(f1_score(y_eval, (oof_eval >= 0.5).astype(int), zero_division=0)),
     }
+    if refit_n_estimators is not None:
+        metrics["refit_n_estimators"] = float(refit_n_estimators)
 
     imp_df = (
         pd.DataFrame({"feature": list(FEATURE_COLUMNS), "gain": importances / len(models)})
@@ -369,6 +412,7 @@ def train_noise_classifier(
         config=config,
         recommended_threshold=best_thr,
         metrics=metrics,
+        refit_model=refit_model,
     )
 
     if out_dir is not None:

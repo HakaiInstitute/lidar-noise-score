@@ -54,7 +54,7 @@ pixi run predict --model models/stage2/model.joblib \
 Notes:
 
 - **Sampling** puts 75% of patches near noise hotspots, found with a coarse COPC probe, and 25% at random. Pass `--no-prioritize-noise` for uniform sampling. Per-survey label counts are written to `<out-dir>/manifest.csv`.
-- **Training** uses `StratifiedGroupKFold` grouped by survey and caps positives per survey (`--max-pos-per-survey`). It writes `model.joblib`, `metrics.json`, `fold_metrics.csv`, and `feature_importances.csv`. Add `--include-withheld` if your QC used the LAS Withheld bit.
+- **Training** uses `StratifiedGroupKFold` grouped by survey, caps positives per survey (`--max-pos-per-survey`), and fits a single full-data `--refit` model after CV for faster `lns` inference. It writes `model.joblib`, `metrics.json`, `fold_metrics.csv`, and `feature_importances.csv`. Add `--include-withheld` if your QC used the LAS Withheld bit.
 - **QA review:** Open the `*_qa.laz` clips in CloudCompare or QGIS and colour them by `NoiseProb`. Mark missed noise as Class 7 (low) or 18 (high), then save the cleaned tiles to `data/clean_tiles/`. Repeat steps 4–5 if needed.
 - **Python prediction output** adds `NoiseProb`, `RoughHAG`, and `OrigClass` as extra dimensions. With `--threshold`, points at or above the threshold become Class 7 where `RoughHAG <= 0` and Class 18 otherwise. Start from `best_f1_threshold` in `metrics.json`.
 - **Remote scoring:** `predict` can also score a bounding box straight from STAC with `--survey-id <ID> --bounds XMIN YMIN XMAX YMAX`.
@@ -65,7 +65,7 @@ Notes:
 pixi run export-model --model models/stage2/model.joblib --output models/stage2/model.json.gz
 ```
 
-This flattens the LightGBM ensemble into a compact gzipped JSON that `lns` reads. Plain `.json` output also works.
+This flattens the LightGBM model into a compact gzipped JSON that `lns` reads (by default `--export-mode auto` exports the single full-data refit model if present, or pass `--export-mode ensemble` to export all CV folds). Plain `.json` output also works.
 
 ## Features
 

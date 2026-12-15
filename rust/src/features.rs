@@ -1249,7 +1249,8 @@ fn compute_radius_counts(
     (n_r1, n_r4)
 }
 
-/// 3D distance to nearest point from a different `PointSourceId` inside 2D overlap.
+/// 3D distance to nearest point from a different `PointSourceId` inside 2D overlap,
+/// computed with a single 5 m 2D CSR voxel grid (zero k-d trees, mathematically exact).
 fn compute_cross_swath_d3d(
     pts: &[[f32; 3]],
     psid: &[i32],
@@ -1259,20 +1260,290 @@ fn compute_cross_swath_d3d(
 ) -> Vec<f32> {
     let n = pts.len();
     let mut out = vec![f32::NAN; core_n];
+    if n < 2 || core_n == 0 {
+        return out;
+    }
 
-    let mut by_swath_core: HashMap<i32, Vec<usize>> = HashMap::new();
-    let all_swaths = {
-        let mut seen: HashMap<i32, ()> = HashMap::new();
-        for (i, &s) in psid.iter().enumerate() {
-            seen.insert(s, ());
-            if i < core_n {
-                by_swath_core.entry(s).or_default().push(i);
+    let first_s = psid[0];
+    if !psid.iter().any(|&s| s != first_s) {
+        return out;
+    }
+
+    let cell = overlap_2d_radius;
+    let inv_cell = 1.0 / cell;
+    let r2d_sq = overlap_2d_radius * overlap_2d_radius;
+    let max_d_sq = max_dist * max_dist;
+    let ring_max = (max_dist / cell).ceil() as i64;
+
+    let max_xy = pts
+        .iter()
+        .fold(0.0f32, |acc, p| acc.max(p[0]).max(p[1])) as f64;
+    if max_xy * (inv_cell as f64) >= 1_000_000_000.0 {
+        return compute_cross_swath_d3d_kdtree(pts, psid, core_n, overlap_2d_radius, max_dist);
+    }
+
+    // Build flat sorted CSR 2D cell grid (cell_size = overlap_2d_radius = 5.0m)
+    let mut pairs: Vec<(u64, u32)> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let p = pts[i];
+            let gx = (p[0] * inv_cell).floor().max(0.0) as u64;
+            let gy = (p[1] * inv_cell).floor().max(0.0) as u64;
+            ((gx << 32) | (gy & 0xFFFF_FFFF), i as u32)
+        })
+        .collect();
+    pairs.par_sort_unstable_by_key(|&(k, _)| k);
+
+    let mut order = Vec::with_capacity(n);
+    let mut sorted_pts = Vec::with_capacity(n);
+    let mut sorted_psid = Vec::with_capacity(n);
+    // (key, start, end, uniform_swath or i32::MIN if mixed)
+    let mut cells: Vec<(u64, u32, u32, i32)> = Vec::with_capacity(n / 16 + 1);
+
+    let mut start = 0u32;
+    let mut cur_swath = psid[pairs[0].1 as usize];
+    for i in 0..n {
+        let orig = pairs[i].1;
+        let s = psid[orig as usize];
+        if s != cur_swath {
+            cur_swath = i32::MIN;
+        }
+        order.push(orig);
+        sorted_pts.push(pts[orig as usize]);
+        sorted_psid.push(s);
+        if i + 1 == n || pairs[i + 1].0 != pairs[i].0 {
+            cells.push((pairs[i].0, start, (i + 1) as u32, cur_swath));
+            start = (i + 1) as u32;
+            if i + 1 < n {
+                cur_swath = psid[pairs[i + 1].1 as usize];
             }
         }
-        seen.len()
-    };
-    if all_swaths < 2 {
-        return out;
+    }
+
+    let mut cmap = VoxelMap::new(cells.len());
+    for (ci, &(key, _, _, _)) in cells.iter().enumerate() {
+        cmap.insert(key, ci as u32);
+    }
+
+    let cell_results: Vec<Vec<(u32, f32)>> = cells
+        .par_iter()
+        .map(|&(key, s, e, cell_swath)| {
+            let s = s as usize;
+            let e = e as usize;
+            let mut has_core = false;
+            for &orig in &order[s..e] {
+                if (orig as usize) < core_n {
+                    has_core = true;
+                    break;
+                }
+            }
+            if !has_core {
+                return Vec::new();
+            }
+
+            let gx = (key >> 32) as i64;
+            let gy = (key & 0xFFFF_FFFF) as i64;
+
+            // Gather present cells in 3x3 ring (covers 2D radius <= overlap_2d_radius)
+            let mut ring1: [(usize, usize, i32); 9] = [(0, 0, 0); 9];
+            let mut n_ring1 = 0usize;
+            let mut all_same_swath = cell_swath != i32::MIN;
+
+            for ox in -1..=1i64 {
+                let nx = gx + ox;
+                if nx < 0 {
+                    continue;
+                }
+                for oy in -1..=1i64 {
+                    let ny = gy + oy;
+                    if ny < 0 {
+                        continue;
+                    }
+                    let nkey = ((nx as u64) << 32) | (ny as u64);
+                    if let Some(cj) = cmap.get(nkey) {
+                        let (_, ns, ne, sw) = cells[cj as usize];
+                        if sw != cell_swath {
+                            all_same_swath = false;
+                        }
+                        ring1[n_ring1] = (ns as usize, ne as usize, sw);
+                        n_ring1 += 1;
+                    }
+                }
+            }
+
+            // O(1) short-circuit for non-overlap interior cells
+            if all_same_swath {
+                return Vec::new();
+            }
+
+            // Lazily gather outer ring cells (up to ring_max) only if a point needs >5m 3D lookup
+            let mut outer_loaded = false;
+            let mut outer: Vec<(usize, usize, i32, f32, f32, f32, f32)> = Vec::new();
+
+            let mut res = Vec::with_capacity(e - s);
+            for pos in s..e {
+                let orig = order[pos];
+                if (orig as usize) >= core_n {
+                    continue;
+                }
+                let p = sorted_pts[pos];
+                let px = p[0];
+                let py = p[1];
+                let pz = p[2];
+                let my_s = sorted_psid[pos];
+
+                let mut has_overlap = false;
+                let mut best_d3_sq = max_d_sq;
+
+                for &(ns, ne, sw) in &ring1[..n_ring1] {
+                    if sw == my_s {
+                        continue;
+                    }
+                    if sw != i32::MIN {
+                        for q in &sorted_pts[ns..ne] {
+                            let dx = px - q[0];
+                            let dy = py - q[1];
+                            let d2 = dx * dx + dy * dy;
+                            if d2 <= r2d_sq {
+                                has_overlap = true;
+                            }
+                            if d2 < best_d3_sq {
+                                let dz = pz - q[2];
+                                let d3 = d2 + dz * dz;
+                                if d3 < best_d3_sq {
+                                    best_d3_sq = d3;
+                                }
+                            }
+                        }
+                    } else {
+                        for idx in ns..ne {
+                            if sorted_psid[idx] == my_s {
+                                continue;
+                            }
+                            let q = sorted_pts[idx];
+                            let dx = px - q[0];
+                            let dy = py - q[1];
+                            let d2 = dx * dx + dy * dy;
+                            if d2 <= r2d_sq {
+                                has_overlap = true;
+                            }
+                            if d2 < best_d3_sq {
+                                let dz = pz - q[2];
+                                let d3 = d2 + dz * dz;
+                                if d3 < best_d3_sq {
+                                    best_d3_sq = d3;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !has_overlap {
+                    continue;
+                }
+
+                // Only if best 3D distance exceeds 5m can an outer-ring cell (2D dist >= 5m) improve it
+                if best_d3_sq > r2d_sq && ring_max > 1 {
+                    if !outer_loaded {
+                        outer_loaded = true;
+                        for ox in -ring_max..=ring_max {
+                            let nx = gx + ox;
+                            if nx < 0 {
+                                continue;
+                            }
+                            for oy in -ring_max..=ring_max {
+                                if ox.abs() <= 1 && oy.abs() <= 1 {
+                                    continue;
+                                }
+                                let ny = gy + oy;
+                                if ny < 0 {
+                                    continue;
+                                }
+                                let nkey = ((nx as u64) << 32) | (ny as u64);
+                                if let Some(cj) = cmap.get(nkey) {
+                                    let (_, ns, ne, sw) = cells[cj as usize];
+                                    let bx0 = (nx as f32) * cell;
+                                    let by0 = (ny as f32) * cell;
+                                    outer.push((
+                                        ns as usize,
+                                        ne as usize,
+                                        sw,
+                                        bx0,
+                                        bx0 + cell,
+                                        by0,
+                                        by0 + cell,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    for &(ns, ne, sw, bx0, bx1, by0, by1) in &outer {
+                        if sw == my_s {
+                            continue;
+                        }
+                        let cdx = if px < bx0 {
+                            bx0 - px
+                        } else if px > bx1 {
+                            px - bx1
+                        } else {
+                            0.0
+                        };
+                        let cdy = if py < by0 {
+                            by0 - py
+                        } else if py > by1 {
+                            py - by1
+                        } else {
+                            0.0
+                        };
+                        if cdx * cdx + cdy * cdy >= best_d3_sq {
+                            continue;
+                        }
+                        for idx in ns..ne {
+                            if sw == i32::MIN && sorted_psid[idx] == my_s {
+                                continue;
+                            }
+                            let q = sorted_pts[idx];
+                            let dx = px - q[0];
+                            let dy = py - q[1];
+                            let d2 = dx * dx + dy * dy;
+                            if d2 < best_d3_sq {
+                                let dz = pz - q[2];
+                                let d3 = d2 + dz * dz;
+                                if d3 < best_d3_sq {
+                                    best_d3_sq = d3;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                res.push((orig, best_d3_sq.sqrt()));
+            }
+            res
+        })
+        .collect();
+
+    for chunk in cell_results {
+        for (orig, v) in chunk {
+            out[orig as usize] = v;
+        }
+    }
+    out
+}
+
+fn compute_cross_swath_d3d_kdtree(
+    pts: &[[f32; 3]],
+    psid: &[i32],
+    core_n: usize,
+    overlap_2d_radius: f32,
+    max_dist: f32,
+) -> Vec<f32> {
+    let n = pts.len();
+    let mut out = vec![f32::NAN; core_n];
+    let mut by_swath_core: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (i, &s) in psid.iter().take(core_n).enumerate() {
+        by_swath_core.entry(s).or_default().push(i);
     }
 
     let r2d_sq = overlap_2d_radius * overlap_2d_radius;
@@ -1335,7 +1606,6 @@ fn compute_cross_swath_d3d(
             out[i] = v;
         }
     }
-
     out
 }
 
@@ -1536,6 +1806,11 @@ fn cov_descriptors_10_and_32(
     (c10, c32)
 }
 
+/// Compute per-swath robust intensity z-score for the first `core_n` points using all points in `intensity`/`psid`.
+pub fn compute_intensity_z_swath(intensity: &[f32], psid: &[i32], core_n: usize) -> Vec<f32> {
+    robust_z_per_group(intensity, psid, core_n)
+}
+
 /// Extract all 49 features for every point in `cloud`.
 pub fn extract_features(cloud: &PointCloud, params: &FeatureParams) -> FeatureTable {
     extract_features_timed(cloud, cloud.len(), params).0
@@ -1548,6 +1823,34 @@ pub fn extract_features_timed(
     core_count: usize,
     params: &FeatureParams,
 ) -> (FeatureTable, FeatureTimings) {
+    extract_features_with_swath_z(cloud, core_count, params, None)
+}
+
+/// Like [`extract_features_timed`], with an optional precomputed full-tile `intensity_z_swath`
+/// slice (length `>= core_count`) so spatial sub-tiles keep consistent swath normalization.
+pub fn extract_features_with_swath_z(
+    cloud: &PointCloud,
+    core_count: usize,
+    params: &FeatureParams,
+    precomputed_intensity_z_swath: Option<&[f32]>,
+) -> (FeatureTable, FeatureTimings) {
+    extract_features_with_progress(cloud, core_count, params, precomputed_intensity_z_swath, None)
+}
+
+/// Like [`extract_features_with_swath_z`], additionally invoking `on_stage` before each major
+/// compute phase for live progress reporting.
+pub fn extract_features_with_progress(
+    cloud: &PointCloud,
+    core_count: usize,
+    params: &FeatureParams,
+    precomputed_intensity_z_swath: Option<&[f32]>,
+    on_stage: Option<&dyn Fn(&str)>,
+) -> (FeatureTable, FeatureTimings) {
+    let report = |stage: &str| {
+        if let Some(cb) = on_stage {
+            cb(stage);
+        }
+    };
     let mut timings = FeatureTimings::default();
     let n = cloud.len();
     let core_n = core_count.min(n);
@@ -1561,6 +1864,7 @@ pub fn extract_features_timed(
         );
     }
 
+    report("grid stats");
     let t0 = Instant::now();
     // Shift XYZ locally for numerical stability
     let min_x = cloud.x.iter().copied().fold(f64::INFINITY, f64::min);
@@ -1596,16 +1900,21 @@ pub fn extract_features_timed(
         .iter()
         .map(|&v| if v == 0.0 { 1.0 } else { 0.0 })
         .collect();
-    let intensity_z_swath = robust_z_per_group(&cloud.intensity, &cloud.point_source_id, core_n);
+    let intensity_z_swath = match precomputed_intensity_z_swath {
+        Some(pre) => pre[..core_n].to_vec(),
+        None => robust_z_per_group(&cloud.intensity, &cloud.point_source_id, core_n),
+    };
     let gs5 = compute_grid_stats(&x, &y, &z, &cloud.intensity, 5.0, core_n);
     let gs20 = compute_grid_stats(&x, &y, &z, &cloud.intensity, 20.0, core_n);
     timings.meta_grid = t0.elapsed();
 
     // 3. ELM, SMRF+HAG, Euclidean clusters
+    report("elm");
     let t = Instant::now();
     let is_elm_low_all = compute_elm_low(&x, &y, &z, params.elm_cell, params.elm_threshold);
     timings.elm = t.elapsed();
 
+    report("smrf/hag");
     let t = Instant::now();
     let rough_hag = compute_smrf_hag(
         &x,
@@ -1619,11 +1928,13 @@ pub fn extract_features_timed(
     let is_elm_low = is_elm_low_all[..core_n].to_vec();
     timings.smrf_hag = t.elapsed();
 
+    report("clustering");
     let t = Instant::now();
     let log_cluster_size = compute_log_cluster_size(&x, &y, &z, params.cluster_tolerance, core_n);
     timings.cluster = t.elapsed();
 
     // 4. Optional Riegl extra dimensions (reusing 20m CSR cell groups)
+    report("extra dims");
     let t = Instant::now();
     let (reflectance, reflectance_local_z_c20) = match &cloud.reflectance {
         Some(v) => (
@@ -1653,6 +1964,7 @@ pub fn extract_features_timed(
     timings.extra_dims = t.elapsed();
 
     // 5. Parallel 3D k-NN distances, k=10 / k=32 covariance geometry, and zero-alloc voxel radius counts
+    report("k-d tree");
     let t = Instant::now();
     let pts: Vec<[f32; 3]> = (0..n)
         .map(|i| [x[i] as f32, y[i] as f32, z[i] as f32])
@@ -1662,6 +1974,7 @@ pub fn extract_features_timed(
     let k_eff = NonZero::new(n.min(32)).unwrap();
     timings.knn_build = t.elapsed();
 
+    report("knn/cov");
     let t = Instant::now();
     let knn_geom: Vec<[f32; 16]> = (0..core_n)
         .into_par_iter()
@@ -1711,6 +2024,7 @@ pub fn extract_features_timed(
         .collect();
     timings.knn_cov = t.elapsed();
 
+    report("radius");
     let t = Instant::now();
     let (n_neighbors_r1, n_neighbors_r4) = compute_radius_counts(&pts, core_n, &tree);
     timings.radius = t.elapsed();
@@ -1752,6 +2066,7 @@ pub fn extract_features_timed(
     }
 
     // 6. Cross-swath consistency
+    report("cross-swath");
     let t = Instant::now();
     let cross_swath_d3d = compute_cross_swath_d3d(
         &pts,

@@ -190,6 +190,12 @@ fn main() {
     let pred_dur = t_pred.elapsed();
     let feat_pred_total = t_total.elapsed();
 
+    let refit_bytes = build_realistic_model_json(1, 270, 6);
+    let refit_model = NoiseModel::from_json_bytes(&refit_bytes).unwrap();
+    let t_refit = Instant::now();
+    let _refit_probs = refit_model.predict_proba_columns(&feats.columns, n_core);
+    let refit_dur = t_refit.elapsed();
+
     println!("\n=== Feature + Inference Timings ===");
     println!("  meta_grid   : {:7.1} ms", ft.meta_grid.as_secs_f64() * 1000.0);
     println!("  elm         : {:7.1} ms", ft.elm.as_secs_f64() * 1000.0);
@@ -200,8 +206,13 @@ fn main() {
     println!("  knn_cov     : {:7.1} ms", ft.knn_cov.as_secs_f64() * 1000.0);
     println!("  radius      : {:7.1} ms", ft.radius.as_secs_f64() * 1000.0);
     println!("  cross_swath : {:7.1} ms", ft.cross_swath.as_secs_f64() * 1000.0);
-    println!("  predict     : {:7.1} ms", pred_dur.as_secs_f64() * 1000.0);
-    println!("  TOTAL       : {:7.1} ms", feat_pred_total.as_secs_f64() * 1000.0);
+    println!("  predict 5x  : {:7.1} ms (5 folds, 1350 trees)", pred_dur.as_secs_f64() * 1000.0);
+    println!("  predict 1x  : {:7.1} ms (1 refit, 270 trees)", refit_dur.as_secs_f64() * 1000.0);
+    println!("  TOTAL (5x)  : {:7.1} ms", feat_pred_total.as_secs_f64() * 1000.0);
+    println!(
+        "  TOTAL (1x)  : {:7.1} ms",
+        (ft.total() + refit_dur).as_secs_f64() * 1000.0
+    );
 
     // Parity summary stats across core points
     let mut prob_sum = 0.0f64;

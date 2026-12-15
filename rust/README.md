@@ -47,6 +47,9 @@ Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and
 | `-r, --recursive` | `false` | Recurse into subdirectories when an input is a directory |
 | `--skip-existing` | `false` | Skip tiles whose output file already exists in `--out-dir` |
 | `--threads <N>` | all CPUs | Cap Rayon worker threads |
+| `--tile-workers <N>` | `1` | Process `N` tiles concurrently to overlap LAZ I/O and serial phases (e.g. `2`–`3` on multi-core servers) |
+| `--subtile-size <METERS>` | `300.0` | Internal overlapping spatial sub-tile span for large tiles (`0` to disable) |
+| `--early-exit <PROB>` | *(none)* | Exact provable early-exit cutoff (e.g. `0.005`): skips remaining trees once guaranteed below `<PROB>` (zero false negatives) |
 | `-q, --quiet` | `false` | Suppress progress bar and summary messages |
 | `--timings` | `false` | Print per-stage timing breakdown for each tile and a batch summary |
 

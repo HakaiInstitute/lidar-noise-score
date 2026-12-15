@@ -110,6 +110,9 @@ fn test_buffered_tile_scoring_writes_valid_noise_prob_vlr() {
         feature_params: FeatureParams::default(),
         quiet: true,
         timings: false,
+        tile_workers: 2,
+        subtile_size: 25.0,
+        early_exit_prob: None,
     };
 
     let reports = score_tiles_batch(&[tile_a.clone(), tile_b.clone()], &out_dir, &model, &opts)
@@ -260,6 +263,7 @@ fn test_classify_threshold_and_rescore_preserves_extra_bytes() {
         feature_params: FeatureParams::default(),
         quiet: true,
         timings: false,
+        ..ScoreOptions::default()
     };
 
     score_tiles_batch(&[tile], &out_dir1, &model, &opts).unwrap();
@@ -347,5 +351,39 @@ fn test_compact_model_nan_and_batch_parity() {
             probs[i],
             expected
         );
+    }
+
+    // Verify exact early-exit never produces false negatives on a 40-tree fold
+    let mut tree_strs = Vec::new();
+    for _ in 0..40 {
+        tree_strs.push("[[23, 0.0, 0, 1, 2], [-0.25], [0.15]]");
+    }
+    let deep_json = format!(
+        r#"{{
+          "format_version": 2,
+          "feature_columns": {cols_json},
+          "recommended_threshold": 0.5,
+          "folds": [[{}]]
+        }}"#,
+        tree_strs.join(",")
+    );
+    let deep_model = NoiseModel::from_json_bytes(deep_json.as_bytes()).unwrap();
+    let exact_probs = deep_model.predict_proba_columns(&cols, n);
+    let fast_probs = deep_model.predict_proba_columns_with_early_exit(&cols, n, Some(0.05));
+    for i in 0..n {
+        if exact_probs[i] >= 0.05 {
+            assert!(
+                (fast_probs[i] - exact_probs[i]).abs() < 1e-6,
+                "early-exit altered candidate at i={i}: exact={}, fast={}",
+                exact_probs[i],
+                fast_probs[i]
+            );
+        } else {
+            assert!(
+                fast_probs[i] < 0.05,
+                "early-exit exceeded cutoff at i={i}: fast={}",
+                fast_probs[i]
+            );
+        }
     }
 }

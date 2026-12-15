@@ -264,7 +264,33 @@ pub struct FoldBooster {
     nodes: Vec<CompactNode>,
     /// Start/end offsets (`tree_offsets[t]..tree_offsets[t+1]`) into `nodes` for each tree.
     tree_offsets: Vec<usize>,
+    /// Exact upper bound on the sum of leaf values of all trees strictly after tree `t`.
+    rem_max: Vec<f64>,
     has_missing_zero: bool,
+}
+
+fn compute_rem_max(nodes: &[CompactNode], tree_offsets: &[usize]) -> Vec<f64> {
+    let n_trees = tree_offsets.len().saturating_sub(1);
+    let mut tree_max = vec![0.0f64; n_trees];
+    for t in 0..n_trees {
+        let mut mx = f64::NEG_INFINITY;
+        for &node in &nodes[tree_offsets[t]..tree_offsets[t + 1]] {
+            if node.is_leaf() {
+                let v = node.val as f64;
+                if v > mx {
+                    mx = v;
+                }
+            }
+        }
+        tree_max[t] = if mx.is_finite() { mx } else { 0.0 };
+    }
+    let mut rem_max = vec![0.0f64; n_trees];
+    let mut acc = 0.0f64;
+    for t in (0..n_trees).rev() {
+        rem_max[t] = acc;
+        acc += tree_max[t];
+    }
+    rem_max
 }
 
 impl FoldBooster {
@@ -322,9 +348,11 @@ impl FoldBooster {
             tree_offsets.push(nodes.len());
         }
         let has_missing_zero = nodes.iter().any(|n| !n.is_leaf() && n.missing_zero());
+        let rem_max = compute_rem_max(&nodes, &tree_offsets);
         Ok(Self {
             nodes,
             tree_offsets,
+            rem_max,
             has_missing_zero,
         })
     }
@@ -391,9 +419,11 @@ impl FoldBooster {
             tree_offsets.push(nodes.len());
         }
         let has_missing_zero = nodes.iter().any(|n| !n.is_leaf() && n.missing_zero());
+        let rem_max = compute_rem_max(&nodes, &tree_offsets);
         Ok(Self {
             nodes,
             tree_offsets,
+            rem_max,
             has_missing_zero,
         })
     }
@@ -508,11 +538,30 @@ impl NoiseModel {
     /// Predict noise probability `[0, 1]` for the first `n_points` rows of a column-major
     /// feature matrix (`cols[feat_idx][point_idx]`).
     ///
-    /// Uses L1-cache-blocked, tree-outer, 4-way unrolled evaluation so both the active tree
+    /// Uses L1-cache-blocked, tree-outer, 8-way branchless evaluation so both the active tree
     /// and the active block of 64 point feature rows stay resident in L1 cache.
     pub fn predict_proba_columns(&self, cols: &[Vec<f32>], n_points: usize) -> Vec<f32> {
+        self.predict_proba_columns_with_early_exit(cols, n_points, None)
+    }
+
+    /// Like [`Self::predict_proba_columns`], with optional mathematically exact early-exit pruning.
+    ///
+    /// When `early_exit_prob = Some(p)` (with `0 < p < 1`), any point whose running margin plus
+    /// the exact maximum possible sum of all remaining trees (`rem_max[t]`) is strictly below
+    /// `logit(p)` stops evaluating remaining trees early. Every point whose true probability is
+    /// `>= p` is guaranteed to be evaluated through 100% of all trees (zero false negatives).
+    pub fn predict_proba_columns_with_early_exit(
+        &self,
+        cols: &[Vec<f32>],
+        n_points: usize,
+        early_exit_prob: Option<f32>,
+    ) -> Vec<f32> {
         const BLOCK: usize = 64;
         const NF: usize = FEATURE_COLUMNS.len();
+
+        let logit_cut = early_exit_prob
+            .filter(|&p| p > 0.0 && p < 1.0)
+            .map(|p| ((p as f64) / (1.0 - (p as f64))).ln());
 
         let mut out = vec![0.0f32; n_points];
         let inv_folds = 1.0f32 / (self.folds.len() as f32);
@@ -534,31 +583,62 @@ impl NoiseModel {
                     }
 
                     let mut raw = [0.0f64; BLOCK];
+                    let mut active = [0usize; BLOCK];
                     for fold in &self.folds {
                         raw[..m].fill(0.0);
+                        let n_trees = fold.num_trees();
+                        let mut n_active = m;
+                        for b in 0..m {
+                            active[b] = b;
+                        }
 
-                        for w in fold.tree_offsets.windows(2) {
-                            let tree = &fold.nodes[w[0]..w[1]];
-                            let m8 = m & !7;
-                            let mut b = 0usize;
+                        for t in 0..n_trees {
+                            let tree = &fold.nodes[fold.tree_offsets[t]..fold.tree_offsets[t + 1]];
                             if !fold.has_missing_zero {
-                                while b < m8 {
-                                    let chunk_rows: &[[f32; NF]; 8] =
-                                        (&rows[b..b + 8]).try_into().unwrap();
-                                    let vals = eval_tree_8_fast(tree, chunk_rows);
-                                    for k in 0..8 {
-                                        raw[b + k] += vals[k];
+                                if n_active == m {
+                                    let m8 = m & !7;
+                                    let mut b = 0usize;
+                                    while b < m8 {
+                                        let chunk_rows: &[[f32; NF]; 8] =
+                                            (&rows[b..b + 8]).try_into().unwrap();
+                                        let vals = eval_tree_8_fast(tree, chunk_rows);
+                                        for k in 0..8 {
+                                            raw[b + k] += vals[k];
+                                        }
+                                        b += 8;
                                     }
-                                    b += 8;
-                                }
-                                while b < m {
-                                    raw[b] += eval_tree_fast(tree, &rows[b]);
-                                    b += 1;
+                                    while b < m {
+                                        raw[b] += eval_tree_fast(tree, &rows[b]);
+                                        b += 1;
+                                    }
+                                } else {
+                                    for a in 0..n_active {
+                                        let b = active[a];
+                                        raw[b] += eval_tree_fast(tree, &rows[b]);
+                                    }
                                 }
                             } else {
-                                while b < m {
+                                for a in 0..n_active {
+                                    let b = active[a];
                                     raw[b] += eval_tree_generic(tree, &rows[b]);
-                                    b += 1;
+                                }
+                            }
+
+                            if let Some(cut) = logit_cut {
+                                if (t & 15) == 15 && t + 1 < n_trees {
+                                    let bound = fold.rem_max[t];
+                                    let mut next_active = 0usize;
+                                    for a in 0..n_active {
+                                        let b = active[a];
+                                        if raw[b] + bound >= cut {
+                                            active[next_active] = b;
+                                            next_active += 1;
+                                        }
+                                    }
+                                    n_active = next_active;
+                                    if n_active == 0 {
+                                        break;
+                                    }
                                 }
                             }
                         }

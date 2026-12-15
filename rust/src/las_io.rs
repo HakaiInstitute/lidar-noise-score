@@ -80,6 +80,50 @@ impl PointCloud {
     pub fn is_empty(&self) -> bool {
         self.x.is_empty()
     }
+
+    pub fn with_optional_like(cap: usize, template: &PointCloud) -> Self {
+        let mut c = Self::with_capacity(cap);
+        if template.reflectance.is_some() {
+            c.reflectance = Some(Vec::with_capacity(cap));
+        }
+        if template.amplitude.is_some() {
+            c.amplitude = Some(Vec::with_capacity(cap));
+        }
+        if template.deviation.is_some() {
+            c.deviation = Some(Vec::with_capacity(cap));
+        }
+        if template.pulse_width.is_some() {
+            c.pulse_width = Some(Vec::with_capacity(cap));
+        }
+        c
+    }
+
+    #[inline]
+    pub fn push_from(&mut self, src: &PointCloud, idx: usize) {
+        self.x.push(src.x[idx]);
+        self.y.push(src.y[idx]);
+        self.z.push(src.z[idx]);
+        self.intensity.push(src.intensity[idx]);
+        self.return_number.push(src.return_number[idx]);
+        self.number_of_returns.push(src.number_of_returns[idx]);
+        self.scan_angle.push(src.scan_angle[idx]);
+        self.edge_of_flight_line.push(src.edge_of_flight_line[idx]);
+        self.scan_channel.push(src.scan_channel[idx]);
+        self.point_source_id.push(src.point_source_id[idx]);
+        self.orig_class.push(src.orig_class[idx]);
+        if let (Some(dst), Some(s)) = (&mut self.reflectance, &src.reflectance) {
+            dst.push(s[idx]);
+        }
+        if let (Some(dst), Some(s)) = (&mut self.amplitude, &src.amplitude) {
+            dst.push(s[idx]);
+        }
+        if let (Some(dst), Some(s)) = (&mut self.deviation, &src.deviation) {
+            dst.push(s[idx]);
+        }
+        if let (Some(dst), Some(s)) = (&mut self.pulse_width, &src.pulse_width) {
+            dst.push(s[idx]);
+        }
+    }
 }
 
 fn data_type_size(dt: u8) -> usize {
