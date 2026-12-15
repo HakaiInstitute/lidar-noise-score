@@ -1250,7 +1250,8 @@ fn compute_radius_counts(
 }
 
 /// 3D distance to nearest point from a different `PointSourceId` inside 2D overlap,
-/// computed with a single 5 m 2D CSR voxel grid (zero k-d trees, mathematically exact).
+/// computed with a 1 m 2D CSR grid + coarse 5 m O(1) non-overlap skip + exact expanding-ring
+/// early termination (stays fast even on dense 50+ pts/m² multi-swath overlap).
 fn compute_cross_swath_d3d(
     pts: &[[f32; 3]],
     psid: &[i32],
@@ -1269,11 +1270,11 @@ fn compute_cross_swath_d3d(
         return out;
     }
 
-    let cell = overlap_2d_radius;
+    let cell = overlap_2d_radius.min(1.0);
     let inv_cell = 1.0 / cell;
     let r2d_sq = overlap_2d_radius * overlap_2d_radius;
     let max_d_sq = max_dist * max_dist;
-    let ring_max = (max_dist / cell).ceil() as i64;
+    let max_ring_d3 = (max_dist / cell).ceil() as i64;
 
     let max_xy = pts
         .iter()
@@ -1282,7 +1283,7 @@ fn compute_cross_swath_d3d(
         return compute_cross_swath_d3d_kdtree(pts, psid, core_n, overlap_2d_radius, max_dist);
     }
 
-    // Build flat sorted CSR 2D cell grid (cell_size = overlap_2d_radius = 5.0m)
+    // Build flat sorted CSR 1 m 2D cell grid
     let mut pairs: Vec<(u64, u32)> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -1298,7 +1299,7 @@ fn compute_cross_swath_d3d(
     let mut sorted_pts = Vec::with_capacity(n);
     let mut sorted_psid = Vec::with_capacity(n);
     // (key, start, end, uniform_swath or i32::MIN if mixed)
-    let mut cells: Vec<(u64, u32, u32, i32)> = Vec::with_capacity(n / 16 + 1);
+    let mut cells: Vec<(u64, u32, u32, i32)> = Vec::with_capacity(n / 8 + 1);
 
     let mut start = 0u32;
     let mut cur_swath = psid[pairs[0].1 as usize];
@@ -1321,8 +1322,22 @@ fn compute_cross_swath_d3d(
     }
 
     let mut cmap = VoxelMap::new(cells.len());
-    for (ci, &(key, _, _, _)) in cells.iter().enumerate() {
+    // Coarse cell grid (size >= overlap_2d_radius) for O(1) non-overlap interior short-circuit
+    let coarse_ratio = (overlap_2d_radius / cell).ceil().max(1.0) as u64;
+    let mut coarse_swath: HashMap<u64, i32> = HashMap::with_capacity(cells.len() / 16 + 16);
+    for (ci, &(key, _, _, sw)) in cells.iter().enumerate() {
         cmap.insert(key, ci as u32);
+        let cx = (key >> 32) / coarse_ratio;
+        let cy = (key & 0xFFFF_FFFF) / coarse_ratio;
+        let ckey = (cx << 32) | cy;
+        coarse_swath
+            .entry(ckey)
+            .and_modify(|e| {
+                if *e != sw {
+                    *e = i32::MIN;
+                }
+            })
+            .or_insert(sw);
     }
 
     let cell_results: Vec<Vec<(u32, f32)>> = cells
@@ -1344,41 +1359,39 @@ fn compute_cross_swath_d3d(
             let gx = (key >> 32) as i64;
             let gy = (key & 0xFFFF_FFFF) as i64;
 
-            // Gather present cells in 3x3 ring (covers 2D radius <= overlap_2d_radius)
-            let mut ring1: [(usize, usize, i32); 9] = [(0, 0, 0); 9];
-            let mut n_ring1 = 0usize;
-            let mut all_same_swath = cell_swath != i32::MIN;
-
-            for ox in -1..=1i64 {
-                let nx = gx + ox;
-                if nx < 0 {
-                    continue;
-                }
-                for oy in -1..=1i64 {
-                    let ny = gy + oy;
-                    if ny < 0 {
+            // O(1) short-circuit for non-overlap interior regions using coarse 5m swath map
+            if cell_swath != i32::MIN {
+                let cx = gx / (coarse_ratio as i64);
+                let cy = gy / (coarse_ratio as i64);
+                let mut all_same = true;
+                'coarse: for ox in -1..=1i64 {
+                    let nx = cx + ox;
+                    if nx < 0 {
                         continue;
                     }
-                    let nkey = ((nx as u64) << 32) | (ny as u64);
-                    if let Some(cj) = cmap.get(nkey) {
-                        let (_, ns, ne, sw) = cells[cj as usize];
-                        if sw != cell_swath {
-                            all_same_swath = false;
+                    for oy in -1..=1i64 {
+                        let ny = cy + oy;
+                        if ny < 0 {
+                            continue;
                         }
-                        ring1[n_ring1] = (ns as usize, ne as usize, sw);
-                        n_ring1 += 1;
+                        let ckey = ((nx as u64) << 32) | (ny as u64);
+                        if let Some(&sw) = coarse_swath.get(&ckey) {
+                            if sw != cell_swath {
+                                all_same = false;
+                                break 'coarse;
+                            }
+                        }
                     }
+                }
+                if all_same {
+                    return Vec::new();
                 }
             }
 
-            // O(1) short-circuit for non-overlap interior cells
-            if all_same_swath {
-                return Vec::new();
-            }
-
-            // Lazily gather outer ring cells (up to ring_max) only if a point needs >5m 3D lookup
-            let mut outer_loaded = false;
-            let mut outer: Vec<(usize, usize, i32, f32, f32, f32, f32)> = Vec::new();
+            let cell_x0 = (gx as f32) * cell;
+            let cell_x1 = cell_x0 + cell;
+            let cell_y0 = (gy as f32) * cell;
+            let cell_y1 = cell_y0 + cell;
 
             let mut res = Vec::with_capacity(e - s);
             for pos in s..e {
@@ -1392,133 +1405,123 @@ fn compute_cross_swath_d3d(
                 let pz = p[2];
                 let my_s = sorted_psid[pos];
 
+                let d_edge = (px - cell_x0)
+                    .min(cell_x1 - px)
+                    .min(py - cell_y0)
+                    .min(cell_y1 - py)
+                    .max(0.0);
+
                 let mut has_overlap = false;
                 let mut best_d3_sq = max_d_sq;
 
-                for &(ns, ne, sw) in &ring1[..n_ring1] {
-                    if sw == my_s {
-                        continue;
-                    }
-                    if sw != i32::MIN {
-                        for q in &sorted_pts[ns..ne] {
-                            let dx = px - q[0];
-                            let dy = py - q[1];
-                            let d2 = dx * dx + dy * dy;
-                            if d2 <= r2d_sq {
-                                has_overlap = true;
-                            }
-                            if d2 < best_d3_sq {
-                                let dz = pz - q[2];
-                                let d3 = d2 + dz * dz;
-                                if d3 < best_d3_sq {
-                                    best_d3_sq = d3;
-                                }
-                            }
-                        }
+                for ring in 0..=max_ring_d3 {
+                    let min_cur_d = if ring == 0 {
+                        0.0
                     } else {
-                        for idx in ns..ne {
-                            if sorted_psid[idx] == my_s {
-                                continue;
-                            }
-                            let q = sorted_pts[idx];
-                            let dx = px - q[0];
-                            let dy = py - q[1];
-                            let d2 = dx * dx + dy * dy;
-                            if d2 <= r2d_sq {
-                                has_overlap = true;
-                            }
-                            if d2 < best_d3_sq {
-                                let dz = pz - q[2];
-                                let d3 = d2 + dz * dz;
-                                if d3 < best_d3_sq {
-                                    best_d3_sq = d3;
-                                }
-                            }
-                        }
+                        ((ring - 1) as f32) * cell + d_edge
+                    };
+                    let min_cur_d2 = min_cur_d * min_cur_d;
+                    if !has_overlap && min_cur_d2 > r2d_sq {
+                        break;
                     }
-                }
-
-                if !has_overlap {
-                    continue;
-                }
-
-                // Only if best 3D distance exceeds 5m can an outer-ring cell (2D dist >= 5m) improve it
-                if best_d3_sq > r2d_sq && ring_max > 1 {
-                    if !outer_loaded {
-                        outer_loaded = true;
-                        for ox in -ring_max..=ring_max {
-                            let nx = gx + ox;
-                            if nx < 0 {
-                                continue;
-                            }
-                            for oy in -ring_max..=ring_max {
-                                if ox.abs() <= 1 && oy.abs() <= 1 {
-                                    continue;
-                                }
-                                let ny = gy + oy;
-                                if ny < 0 {
-                                    continue;
-                                }
-                                let nkey = ((nx as u64) << 32) | (ny as u64);
-                                if let Some(cj) = cmap.get(nkey) {
-                                    let (_, ns, ne, sw) = cells[cj as usize];
-                                    let bx0 = (nx as f32) * cell;
-                                    let by0 = (ny as f32) * cell;
-                                    outer.push((
-                                        ns as usize,
-                                        ne as usize,
-                                        sw,
-                                        bx0,
-                                        bx0 + cell,
-                                        by0,
-                                        by0 + cell,
-                                    ));
-                                }
-                            }
-                        }
+                    if has_overlap && min_cur_d2 >= best_d3_sq {
+                        break;
                     }
 
-                    for &(ns, ne, sw, bx0, bx1, by0, by1) in &outer {
-                        if sw == my_s {
+                    // Visit every cell on the Chebyshev perimeter max(|ox|, |oy|) == ring
+                    for ox in -ring..=ring {
+                        let nx = gx + ox;
+                        if nx < 0 {
                             continue;
                         }
-                        let cdx = if px < bx0 {
-                            bx0 - px
-                        } else if px > bx1 {
-                            px - bx1
-                        } else {
-                            0.0
-                        };
-                        let cdy = if py < by0 {
-                            by0 - py
-                        } else if py > by1 {
-                            py - by1
-                        } else {
-                            0.0
-                        };
-                        if cdx * cdx + cdy * cdy >= best_d3_sq {
-                            continue;
-                        }
-                        for idx in ns..ne {
-                            if sw == i32::MIN && sorted_psid[idx] == my_s {
+                        let y_step = if ox.abs() == ring { 1 } else { (2 * ring).max(1) };
+                        let mut oy = -ring;
+                        while oy <= ring {
+                            let ny = gy + oy;
+                            oy += y_step;
+                            if ny < 0 {
                                 continue;
                             }
-                            let q = sorted_pts[idx];
-                            let dx = px - q[0];
-                            let dy = py - q[1];
-                            let d2 = dx * dx + dy * dy;
-                            if d2 < best_d3_sq {
-                                let dz = pz - q[2];
-                                let d3 = d2 + dz * dz;
-                                if d3 < best_d3_sq {
-                                    best_d3_sq = d3;
+                            let nkey = ((nx as u64) << 32) | (ny as u64);
+                            let Some(cj) = cmap.get(nkey) else {
+                                continue;
+                            };
+                            let (_, ns, ne, sw) = cells[cj as usize];
+                            if sw == my_s {
+                                continue;
+                            }
+
+                            if ring > 0 {
+                                let bx0 = (nx as f32) * cell;
+                                let bx1 = bx0 + cell;
+                                let by0 = (ny as f32) * cell;
+                                let by1 = by0 + cell;
+                                let cdx = if px < bx0 {
+                                    bx0 - px
+                                } else if px > bx1 {
+                                    px - bx1
+                                } else {
+                                    0.0
+                                };
+                                let cdy = if py < by0 {
+                                    by0 - py
+                                } else if py > by1 {
+                                    py - by1
+                                } else {
+                                    0.0
+                                };
+                                let cell_d2 = cdx * cdx + cdy * cdy;
+                                if cell_d2 >= best_d3_sq {
+                                    continue;
+                                }
+                            }
+
+                            let ns = ns as usize;
+                            let ne = ne as usize;
+                            if sw != i32::MIN {
+                                for q in &sorted_pts[ns..ne] {
+                                    let dx = px - q[0];
+                                    let dy = py - q[1];
+                                    let d2 = dx * dx + dy * dy;
+                                    if d2 <= r2d_sq {
+                                        has_overlap = true;
+                                    }
+                                    if d2 < best_d3_sq {
+                                        let dz = pz - q[2];
+                                        let d3 = d2 + dz * dz;
+                                        if d3 < best_d3_sq {
+                                            best_d3_sq = d3;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for idx in ns..ne {
+                                    if sorted_psid[idx] == my_s {
+                                        continue;
+                                    }
+                                    let q = sorted_pts[idx];
+                                    let dx = px - q[0];
+                                    let dy = py - q[1];
+                                    let d2 = dx * dx + dy * dy;
+                                    if d2 <= r2d_sq {
+                                        has_overlap = true;
+                                    }
+                                    if d2 < best_d3_sq {
+                                        let dz = pz - q[2];
+                                        let d3 = d2 + dz * dz;
+                                        if d3 < best_d3_sq {
+                                            best_d3_sq = d3;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                res.push((orig, best_d3_sq.sqrt()));
+                if has_overlap {
+                    res.push((orig, best_d3_sq.sqrt()));
+                }
             }
             res
         })

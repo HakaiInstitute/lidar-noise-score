@@ -11,7 +11,7 @@ Automatic noise detection for aerial LiDAR point clouds.
 
 ## Install
 
-Download the binary for your platform (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and a trained `model.json.gz` from the [GitHub Releases](https://github.com/HakaiInstitute/lidar-noise-score/releases) page.
+Download the binary for your platform (`lns-windows-x86_64.exe` or `lns-linux-x86_64`, targeting x86-64-v3 / AVX2 CPUs from ~2013+) and a trained `model.json.gz` from the [GitHub Releases](https://github.com/HakaiInstitute/lidar-noise-score/releases) page.
 
 On other platforms, build from source with a [Rust toolchain](https://rustup.rs/):
 
@@ -31,6 +31,9 @@ lns score tiles/ -m model.json.gz -o scored/ --classify-threshold 0.5
 
 # Resume an interrupted run and limit CPU use
 lns score tiles/ -m model.json.gz -o scored/ --skip-existing --threads 8
+
+# High-throughput batch run with concurrent tile workers, exact early-exit, and timings
+lns score tiles/ -m model.json.gz -o scored/ --threads 16 --tile-workers 3 --early-exit 0.005 --timings
 
 # Show model details (fold count, trees, recommended threshold)
 lns info model.json.gz
@@ -57,7 +60,7 @@ Each point is described by 49 features computed from its neighbourhood:
 - agreement with overlapping flight lines
 - Riegl waveform attributes, when present
 
-A LightGBM ensemble trained on labelled survey data turns those features into a noise probability.
+A LightGBM model trained on labelled survey data turns those features into a noise probability.
 
 Models are trained and exported with the Python pipeline in this repository. See [DEVELOPMENT.md](DEVELOPMENT.md) to train your own model or contribute.
 

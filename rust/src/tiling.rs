@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
 use rstar::{RTree, RTreeObject, AABB};
 use walkdir::WalkDir;
 
@@ -132,6 +132,56 @@ pub fn discover_las_files(inputs: &[PathBuf], recursive: bool) -> Result<Vec<Pat
     Ok(files)
 }
 
+/// Format a duration cleanly for ETA display (never overflows into absurd year counts).
+fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else if secs < 86_400 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{}d{:02}h", secs / 86_400, (secs % 86_400) / 3600)
+    }
+}
+
+fn format_points_compact(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", (n as f64) / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", (n as f64) / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.1}k", (n as f64) / 1e3)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// Shared point-weighted progress counters for stable cumulative ETA calculation.
+struct BatchPointTracker {
+    total_points: u64,
+    scored_points: AtomicU64,
+    skipped_points: AtomicU64,
+}
+
+impl BatchPointTracker {
+    fn new(total_points: u64) -> Self {
+        Self {
+            total_points,
+            scored_points: AtomicU64::new(0),
+            skipped_points: AtomicU64::new(0),
+        }
+    }
+
+    fn add_scored(&self, n: u64) {
+        self.scored_points.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn add_skipped(&self, n: u64) {
+        self.skipped_points.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 /// Score a buffered `PointCloud` (first `core_count` points), automatically partitioning large
 /// tiles into overlapping spatial sub-tiles when XY extent exceeds `opts.subtile_size`.
 pub fn score_buffered_cloud(
@@ -140,7 +190,7 @@ pub fn score_buffered_cloud(
     model: &NoiseModel,
     opts: &ScoreOptions,
 ) -> (Vec<f32>, Vec<f32>, FeatureTimings, Duration) {
-    score_buffered_cloud_with_progress(cloud, core_count, model, opts, None, "")
+    score_buffered_cloud_with_progress(cloud, core_count, model, opts, None, None, "")
 }
 
 fn score_buffered_cloud_with_progress(
@@ -149,6 +199,7 @@ fn score_buffered_cloud_with_progress(
     model: &NoiseModel,
     opts: &ScoreOptions,
     worker_pb: Option<&ProgressBar>,
+    tracker: Option<&BatchPointTracker>,
     tile_label: &str,
 ) -> (Vec<f32>, Vec<f32>, FeatureTimings, Duration) {
     if core_count == 0 {
@@ -217,6 +268,9 @@ fn score_buffered_cloud_with_progress(
         let pred_dur = t_pred.elapsed();
         if let Some(pb) = worker_pb {
             pb.set_position(2);
+        }
+        if let Some(tr) = tracker {
+            tr.add_scored(core_count as u64);
         }
         let hag = feats.rough_hag()[..core_count].to_vec();
         return (probs, hag, ft, pred_dur);
@@ -349,6 +403,9 @@ fn score_buffered_cloud_with_progress(
         if let Some(pb) = worker_pb {
             pb.set_position((sub_num + 1) as u64);
         }
+        if let Some(tr) = tracker {
+            tr.add_scored(sub_core_n as u64);
+        }
     }
 
     (probs, core_hag, total_ft, total_pred)
@@ -365,6 +422,7 @@ fn process_one_tile(
     mp: &MultiProgress,
     overall_pb: &ProgressBar,
     worker_pb: &ProgressBar,
+    tracker: &BatchPointTracker,
 ) -> Result<TileScoreReport> {
     let file_name = tile
         .path
@@ -379,6 +437,7 @@ fn process_one_tile(
         worker_pb.set_length(1);
         worker_pb.set_position(1);
         worker_pb.set_message(format!("{tile_label} · skipped"));
+        tracker.add_skipped(tile.bounds.num_points);
         overall_pb.inc(1);
         return Ok(TileScoreReport {
             input: tile.path.clone(),
@@ -421,8 +480,15 @@ fn process_one_tile(
     let read_dur = t_read.elapsed();
 
     let pb_opt = (!opts.quiet).then_some(worker_pb);
-    let (probs, core_hag, feat_timings, pred_dur) =
-        score_buffered_cloud_with_progress(&cloud, core_count, model, opts, pb_opt, &tile_label);
+    let (probs, core_hag, feat_timings, pred_dur) = score_buffered_cloud_with_progress(
+        &cloud,
+        core_count,
+        model,
+        opts,
+        pb_opt,
+        Some(tracker),
+        &tile_label,
+    );
 
     worker_pb.set_message(format!("{tile_label} · writing LAZ"));
     let t_write = Instant::now();
@@ -510,6 +576,9 @@ pub fn score_tiles_batch(
     }
     let rtree = RTree::bulk_load(indexed.clone());
 
+    let total_points: u64 = indexed.iter().map(|t| t.bounds.num_points).sum();
+    let tracker = Arc::new(BatchPointTracker::new(total_points));
+
     let mp = if opts.quiet {
         MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
     } else {
@@ -518,11 +587,52 @@ pub fn score_tiles_batch(
 
     let overall_pb = mp.add(ProgressBar::new(files.len() as u64));
     if !opts.quiet {
+        let tr_eta = Arc::clone(&tracker);
+        let tr_pts = Arc::clone(&tracker);
+        let tr_rate = Arc::clone(&tracker);
         overall_pb.set_style(
             ProgressStyle::with_template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} tiles ({eta}) {msg}",
+                "{spinner:.green} [{elapsed_precise}] [{bar:36.cyan/blue}] {pos}/{len} tiles · {pts_done} (eta {eta_pts}, {pts_rate}) {msg}",
             )
             .unwrap()
+            .with_key("pts_done", move |_state: &ProgressState, w: &mut dyn std::fmt::Write| {
+                let scored = tr_pts.scored_points.load(Ordering::Relaxed);
+                let skipped = tr_pts.skipped_points.load(Ordering::Relaxed);
+                let done = (scored + skipped).min(tr_pts.total_points);
+                let _ = write!(
+                    w,
+                    "{}/{} pts",
+                    format_points_compact(done),
+                    format_points_compact(tr_pts.total_points)
+                );
+            })
+            .with_key("eta_pts", move |state: &ProgressState, w: &mut dyn std::fmt::Write| {
+                let scored = tr_eta.scored_points.load(Ordering::Relaxed);
+                let skipped = tr_eta.skipped_points.load(Ordering::Relaxed);
+                let remaining = tr_eta.total_points.saturating_sub(scored + skipped);
+                if remaining == 0 {
+                    let _ = write!(w, "0s");
+                    return;
+                }
+                let elapsed = state.elapsed().as_secs_f64();
+                if scored == 0 || elapsed < 0.5 {
+                    let _ = write!(w, "--");
+                    return;
+                }
+                let rate = (scored as f64) / elapsed;
+                let eta_s = ((remaining as f64) / rate).round() as u64;
+                let _ = write!(w, "{}", format_eta(eta_s));
+            })
+            .with_key("pts_rate", move |state: &ProgressState, w: &mut dyn std::fmt::Write| {
+                let scored = tr_rate.scored_points.load(Ordering::Relaxed);
+                let elapsed = state.elapsed().as_secs_f64();
+                if scored == 0 || elapsed < 0.5 {
+                    let _ = write!(w, "-- pts/s");
+                    return;
+                }
+                let rate = ((scored as f64) / elapsed).round() as u64;
+                let _ = write!(w, "{} pts/s", format_points_compact(rate));
+            })
             .progress_chars("=>-"),
         );
         overall_pb.enable_steady_tick(Duration::from_millis(120));
@@ -560,6 +670,7 @@ pub fn score_tiles_batch(
                 &mp,
                 &overall_pb,
                 &worker_pb,
+                &tracker,
             )?);
         }
         worker_pb.finish_and_clear();
@@ -572,6 +683,7 @@ pub fn score_tiles_batch(
         let worker_pbs: Vec<ProgressBar> = (0..n_workers).map(make_worker_pb).collect();
 
         std::thread::scope(|s| {
+            let tracker_ref = tracker.as_ref();
             for worker_pb in &worker_pbs {
                 s.spawn(|| {
                     loop {
@@ -589,6 +701,7 @@ pub fn score_tiles_batch(
                             &mp,
                             &overall_pb,
                             worker_pb,
+                            tracker_ref,
                         );
                         slots.lock().unwrap()[i] = Some(res);
                     }

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use las::{Builder, Header, Point, PointDataBuilder, Reader, Vlr, Writer};
+use las::{Builder, Header, PointDataBuilder, Reader, Vlr, Writer};
 
 const READ_CHUNK_SIZE: u64 = 250_000;
 
@@ -256,43 +256,94 @@ pub fn read_tile_bounds(path: &Path) -> Result<TileBounds> {
     })
 }
 
-fn push_point(
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn push_raw_record(
     cloud: &mut PointCloud,
-    pt: &Point,
+    rec: &[u8],
+    transforms: &las::Vector<las::Transform>,
+    is_extended: bool,
+    base_rec_len: usize,
     refl_spec: Option<&ExtraDimSpec>,
     amp_spec: Option<&ExtraDimSpec>,
     dev_spec: Option<&ExtraDimSpec>,
     pw_spec: Option<&ExtraDimSpec>,
-    has_scan_channel: bool,
 ) {
-    cloud.x.push(pt.x);
-    cloud.y.push(pt.y);
-    cloud.z.push(pt.z);
-    cloud.intensity.push(pt.intensity as f32);
-    cloud.return_number.push(pt.return_number as f32);
-    cloud.number_of_returns.push((pt.number_of_returns.max(1)) as f32);
-    cloud.scan_angle.push(pt.scan_angle.abs());
-    cloud.edge_of_flight_line.push(if pt.is_edge_of_flight_line { 1.0 } else { 0.0 });
-    cloud.scan_channel.push(if has_scan_channel {
-        pt.scanner_channel as f32
-    } else {
-        f32::NAN
-    });
-    cloud.point_source_id.push(pt.point_source_id as i32);
-    cloud.orig_class.push(u8::from(pt.classification));
+    let rx = i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+    let ry = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+    let rz = i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+    let intensity = u16::from_le_bytes([rec[12], rec[13]]);
 
+    let (ret_num, num_ret, edge, scan_ch, orig_cls, scan_angle, psid) = if is_extended {
+        let b14 = rec[14];
+        let b15 = rec[15];
+        let sa = i16::from_le_bytes([rec[18], rec[19]]) as f32 * 0.006;
+        let ps = u16::from_le_bytes([rec[20], rec[21]]);
+        (
+            b14 & 0x0F,
+            (b14 >> 4) & 0x0F,
+            (b15 & 0x80) != 0,
+            ((b15 >> 4) & 0x03) as f32,
+            rec[16],
+            sa.abs(),
+            ps as i32,
+        )
+    } else {
+        let b14 = rec[14];
+        let sa = (rec[16] as i8) as f32;
+        let ps = u16::from_le_bytes([rec[18], rec[19]]);
+        (
+            b14 & 0x07,
+            (b14 >> 3) & 0x07,
+            (b14 & 0x80) != 0,
+            f32::NAN,
+            rec[15] & 0x1F,
+            sa.abs(),
+            ps as i32,
+        )
+    };
+
+    cloud.x.push(transforms.x.direct(rx));
+    cloud.y.push(transforms.y.direct(ry));
+    cloud.z.push(transforms.z.direct(rz));
+    cloud.intensity.push(intensity as f32);
+    cloud.return_number.push(ret_num as f32);
+    cloud.number_of_returns.push(num_ret.max(1) as f32);
+    cloud.scan_angle.push(scan_angle);
+    cloud.edge_of_flight_line.push(if edge { 1.0 } else { 0.0 });
+    cloud.scan_channel.push(scan_ch);
+    cloud.point_source_id.push(psid);
+    cloud.orig_class.push(orig_cls);
+
+    let extra = &rec[base_rec_len..];
     if let Some(v) = cloud.reflectance.as_mut() {
-        v.push(refl_spec.map_or(f32::NAN, |s| decode_extra_f32(&pt.extra_bytes, s)));
+        v.push(refl_spec.map_or(f32::NAN, |s| decode_extra_f32(extra, s)));
     }
     if let Some(v) = cloud.amplitude.as_mut() {
-        v.push(amp_spec.map_or(f32::NAN, |s| decode_extra_f32(&pt.extra_bytes, s)));
+        v.push(amp_spec.map_or(f32::NAN, |s| decode_extra_f32(extra, s)));
     }
     if let Some(v) = cloud.deviation.as_mut() {
-        v.push(dev_spec.map_or(f32::NAN, |s| decode_extra_f32(&pt.extra_bytes, s)));
+        v.push(dev_spec.map_or(f32::NAN, |s| decode_extra_f32(extra, s)));
     }
     if let Some(v) = cloud.pulse_width.as_mut() {
-        v.push(pw_spec.map_or(f32::NAN, |s| decode_extra_f32(&pt.extra_bytes, s)));
+        v.push(pw_spec.map_or(f32::NAN, |s| decode_extra_f32(extra, s)));
     }
+}
+
+/// Convert a world-coordinate interval `[w_min, w_max]` into an inclusive raw `i32` range
+/// (padded by 1 ulp) so out-of-buffer neighbor points can be rejected in 2 integer comparisons.
+#[inline]
+fn world_bounds_to_raw_i32(t: &las::Transform, w_min: f64, w_max: f64) -> (i32, i32) {
+    if t.scale == 0.0 {
+        return (i32::MIN, i32::MAX);
+    }
+    let a = ((w_min - t.offset) / t.scale).floor() - 1.0;
+    let b = ((w_max - t.offset) / t.scale).ceil() + 1.0;
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    (
+        lo.clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+        hi.clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+    )
 }
 
 /// Read a core tile plus optional XY-cropped points from neighboring tiles into one `PointCloud`.
@@ -313,7 +364,8 @@ pub fn read_buffered_tile(
     let amp_spec = find_extra(&specs, &["Amplitude"]);
     let dev_spec = find_extra(&specs, &["Deviation"]);
     let pw_spec = find_extra(&specs, &["Pulse width", "PulseWidth", "Pulse_Width"]);
-    let has_scan_channel = header.point_format().is_extended;
+    let is_extended = header.point_format().is_extended;
+    let transforms = *header.transforms();
 
     let n_core = header.number_of_points() as usize;
     let mut cloud = PointCloud::with_capacity(n_core);
@@ -331,21 +383,25 @@ pub fn read_buffered_tile(
     }
 
     let mut pd = PointDataBuilder::new().for_header(&header).build();
+    let rec_len = pd.record_len();
+    let base_rec_len = rec_len - header.point_format().extra_bytes as usize;
     while reader
         .fill_points(READ_CHUNK_SIZE, &mut pd)
         .with_context(|| format!("Read error in {}", core_path.display()))?
         > 0
     {
-        for pt_res in pd.points() {
-            let pt = pt_res.with_context(|| format!("Read error in {}", core_path.display()))?;
-            push_point(
+        let raw = pd.raw_bytes();
+        for rec in raw.chunks_exact(rec_len) {
+            push_raw_record(
                 &mut cloud,
-                &pt,
+                rec,
+                &transforms,
+                is_extended,
+                base_rec_len,
                 refl_spec,
                 amp_spec,
                 dev_spec,
                 pw_spec,
-                has_scan_channel,
             );
         }
     }
@@ -367,19 +423,43 @@ pub fn read_buffered_tile(
             let nb_amp = find_extra(&nb_specs, &["Amplitude"]);
             let nb_dev = find_extra(&nb_specs, &["Deviation"]);
             let nb_pw = find_extra(&nb_specs, &["Pulse width", "PulseWidth", "Pulse_Width"]);
-            let nb_sc = nb_header.point_format().is_extended;
+            let nb_ext = nb_header.point_format().is_extended;
+            let nb_tr = *nb_header.transforms();
+            let (ix_min, ix_max) = world_bounds_to_raw_i32(&nb_tr.x, bx_min, bx_max);
+            let (iy_min, iy_max) = world_bounds_to_raw_i32(&nb_tr.y, by_min, by_max);
 
             let mut nb_pd = PointDataBuilder::new().for_header(&nb_header).build();
+            let nb_rec_len = nb_pd.record_len();
+            let nb_base_len = nb_rec_len - nb_header.point_format().extra_bytes as usize;
             while nb_reader
                 .fill_points(READ_CHUNK_SIZE, &mut nb_pd)
                 .with_context(|| format!("Read error in neighbor {}", nb_path.display()))?
                 > 0
             {
-                for pt_res in nb_pd.points() {
-                    let pt = pt_res
-                        .with_context(|| format!("Read error in neighbor {}", nb_path.display()))?;
-                    if pt.x >= bx_min && pt.x <= bx_max && pt.y >= by_min && pt.y <= by_max {
-                        push_point(&mut cloud, &pt, nb_refl, nb_amp, nb_dev, nb_pw, nb_sc);
+                let raw = nb_pd.raw_bytes();
+                for rec in raw.chunks_exact(nb_rec_len) {
+                    let rx = i32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+                    if rx < ix_min || rx > ix_max {
+                        continue;
+                    }
+                    let ry = i32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+                    if ry < iy_min || ry > iy_max {
+                        continue;
+                    }
+                    let wx = nb_tr.x.direct(rx);
+                    let wy = nb_tr.y.direct(ry);
+                    if wx >= bx_min && wx <= bx_max && wy >= by_min && wy <= by_max {
+                        push_raw_record(
+                            &mut cloud,
+                            rec,
+                            &nb_tr,
+                            nb_ext,
+                            nb_base_len,
+                            nb_refl,
+                            nb_amp,
+                            nb_dev,
+                            nb_pw,
+                        );
                     }
                 }
             }

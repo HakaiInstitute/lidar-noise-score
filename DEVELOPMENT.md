@@ -65,7 +65,11 @@ Notes:
 pixi run export-model --model models/stage2/model.joblib --output models/stage2/model.json.gz
 ```
 
-This flattens the LightGBM model into a compact gzipped JSON that `lns` reads (by default `--export-mode auto` exports the single full-data refit model if present, or pass `--export-mode ensemble` to export all CV folds). Plain `.json` output also works.
+This flattens the LightGBM model into a compact gzipped JSON that `lns` reads (trimming any post-early-stopping trees at `best_iteration_`). Plain `.json` output also works.
+
+- `--export-mode auto` *(default)*: exports the single full-data `--refit` booster if present in `model.joblib` (~5× smaller file and ~5× faster inference in `lns`), otherwise exports all CV folds.
+- `--export-mode refit`: requires `refit_model` and exports only that single booster.
+- `--export-mode ensemble`: exports all CV fold boosters (optionally capped with `--max-folds N`).
 
 ## Features
 
@@ -90,21 +94,22 @@ rust/              Standalone `lns` scoring CLI
 tests/             pytest suite
 ```
 
-## Testing and linting
+## Testing, linting, and benchmarking
 
 ```bash
 pixi run test   # pytest
 pixi run lint   # ruff
 cd rust && cargo test --release
+cd rust && cargo run --release --example bench_pipeline
 ```
 
 ## Releasing
 
-Pushing a `v*` tag runs `.github/workflows/release-cli.yml`. It tests the Rust crate, builds Windows and Linux binaries, and attaches them to a GitHub Release. The tag is stamped into `lns --version`.
+Pushing a `v*` tag runs `.github/workflows/release-cli.yml`. It tests the Rust crate, builds AVX2/FMA (`x86-64-v3`) Windows and Linux binaries, and attaches them to a GitHub Release. The tag is stamped into `lns --version`.
 
 ```bash
-git tag v0.1.0
+git tag v0.1.2
 git push --tags
 # Once the workflow finishes, attach the exported model:
-gh release upload v0.1.0 models/stage2/model.json.gz
+gh release upload v0.1.2 models/stage2/model.json.gz
 ```

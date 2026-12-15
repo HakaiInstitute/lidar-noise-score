@@ -21,6 +21,9 @@ Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and
 
 # Optional: also classify points >= threshold as Class 7 (low) or Class 18 (high)
 .\lns.exe score C:\data\tiles -m C:\models\model.json.gz -o C:\data\scored --classify-threshold 0.5
+
+# High-throughput server run: 3 concurrent tile workers, exact early-exit, and per-stage timings
+./lns-linux-x86_64 score /data/tiles -m model.json.gz -o /data/scored --threads 16 --tile-workers 3 --early-exit 0.005 --timings
 ```
 
 ### Print version & inspect a model bundle
@@ -68,13 +71,21 @@ Extracts all 49 features for a single LAS/LAZ tile to CSV (useful for feature in
 
 ---
 
-## How Neighbor-Tile Buffering Works
+## How Neighbor-Tile Buffering & Sub-Tiling Work
 
 Scoring contiguous tiles in isolation causes points near tile borders to have artificially low neighbor density and smaller cluster sizes. When you pass a directory of tiles with `--buffer 20` (default):
 
 1. `lns` reads only LAS headers to build a 2D `rstar` bounding-box index (milliseconds for hundreds of tiles).
-2. For each tile, it loads the core tile plus a 20 m strip from any touching neighbors, computes all 49 features (SMRF HAG, 2-pass ELM, Euclidean clusters, k-NN/radius density, 3D covariance eigenvalues, relative intensity, cross-swath distance), and runs LightGBM inference on **only the core tile's points**.
-3. It writes the original tile out with the `NoiseProb` ExtraBytes VLR appended (or updated in-place if `NoiseProb` already exists).
+2. For each tile, it loads the core tile plus a 20 m strip from any touching neighbors. If the tile's XY span exceeds `--subtile-size` (default `300` m), it computes `intensity_z_swath` across the full tile and scores overlapping 300 m sub-tiles (with 20 m buffers) so k-d trees, SMRF grids, and cluster sizes stay cache-friendly and aligned with training patches.
+3. All 49 features (SMRF HAG, 2-pass ELM, Euclidean clusters, k-NN/radius density, 3D covariance eigenvalues, relative intensity, 5 m voxel cross-swath distance) and LightGBM inference run on **only the core tile's points**.
+4. It writes the original tile out in bulk LAZ slabs with the `NoiseProb` ExtraBytes VLR appended (or updated in-place if `NoiseProb` already exists).
+
+## Performance Tuning
+
+- **Single refit model:** Models trained with `--refit` (default in `03_train.py`) and exported with `06_export_model.py` contain 1 full-data booster (~200–300 trees) instead of 5 CV folds (~1,350 trees) for ~5× faster inference.
+- **Concurrent tile workers (`--tile-workers N`):** Processing 2–3 tiles concurrently overlaps LAZ I/O and single-threaded phases over the shared Rayon thread pool, with live per-worker progress bars showing each worker's active tile, sub-tile, and compute stage.
+- **Exact early-exit (`--early-exit 0.005`):** Uses exact per-tree leaf upper bounds to stop evaluating remaining trees once a point is mathematically guaranteed to stay below the cutoff (zero false negatives on points `>= cutoff`).
+- **Profiling (`--timings`):** Prints per-stage timings (`read`, `meta_grid`, `elm`, `smrf`, `cluster`, `extra`, `knn_build`, `knn_cov`, `radius`, `xswath`, `predict`, `write`) for each tile and a batch summary.
 
 ---
 
@@ -96,4 +107,4 @@ cargo build --release
 # Output binary: target/release/lns (or target/release/lns.exe on Windows)
 ```
 
-Pre-built binaries for Windows (`x86_64`) and Linux (`x86_64`) are built automatically by [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml) when a `v*` tag is pushed or triggered manually via **Actions → Build CLI Binaries**.
+Pre-built binaries for Windows (`x86_64`) and Linux (`x86_64`) targeting `x86-64-v3` (AVX2 + FMA) are built automatically by [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml) when a `v*` tag is pushed or triggered manually via **Actions → Build CLI Binaries**.
