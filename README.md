@@ -1,4 +1,4 @@
-# lidar-noise-ml
+# lidar-noise-score
 
 Automatic noise labelling (**ASPRS Class 7 Low Noise** and **Class 18 High Noise**) for aerial LiDAR point clouds using **PDAL + Python + LightGBM**, with native HTTP range-request streaming from **COPC** assets in the Hakai STAC catalog (`https://hive.hakai.org/stac`).
 
@@ -20,8 +20,8 @@ Automatic noise labelling (**ASPRS Class 7 Low Noise** and **Class 18 High Noise
 Uses [Pixi](https://pixi.sh/) with `libpdal-core` and `python-pdal` locked for both `linux-64` and `osx-arm64` in `pixi.lock`.
 
 ```bash
-git clone git@github.com:tayden/lidar-noise-ml.git
-cd lidar-noise-ml
+git clone git@github.com:tayden/lidar-noise-score.git
+cd lidar-noise-score
 pixi install
 pixi run test
 ```

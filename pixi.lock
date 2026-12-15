@@ -5934,7 +5934,7 @@ packages:
   size: 433687
   timestamp: 1786599629846
 - pypi: ./
-  name: lidar-noise-ml
+  name: lidar-noise-score
   requires_dist:
   - click>=8.1
   - httpx>=0.27
