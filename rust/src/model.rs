@@ -58,43 +58,229 @@ struct FormatHeader {
     format_version: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MissingMode {
-    NaN,
-    Zero,
+/// Exact `f64 -> f32` cutoff so that for every `x: f32`, `x <= quantize_threshold_le(t)`
+/// is mathematically identical to `(x as f64) <= t`.
+#[inline]
+fn quantize_threshold_le(t: f64) -> f32 {
+    if t.is_nan() {
+        return f32::NAN;
+    }
+    let mut t32 = t as f32;
+    if (t32 as f64) > t {
+        t32 = t32.next_down();
+    }
+    t32
 }
 
-/// Compact flat node layout for cache-friendly, branch-minimal inference.
+/// 8-byte cache-packed tree node stored in pre-order DFS inside a contiguous per-fold arena.
+///
+/// Layout of `meta`:
+/// - bit 31: `is_leaf` (1 = leaf, 0 = split)
+/// - bits 23..=30 (8 bits): mapped feature index in `FEATURE_COLUMNS`
+/// - bit 22: `default_left`
+/// - bit 21: `missing_zero` (1 = `MissingType::Zero`, 0 = `MissingType::NaN`)
+/// - bits 0..=20 (21 bits): `right_child` offset within this tree (`left_child` is always `idx + 1`)
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
-enum FlatNode {
-    Split {
-        feature: u16,
-        threshold: f64,
-        default_left: bool,
-        missing: MissingMode,
-        left: u32,
-        right: u32,
-    },
-    Leaf(f64),
+struct CompactNode {
+    val: f32,
+    meta: u32,
 }
 
-#[derive(Debug, Clone)]
-struct FlatTree {
-    nodes: Vec<FlatNode>,
-}
+const LEAF_BIT: u32 = 1 << 31;
+const DEFAULT_LEFT_BIT: u32 = 1 << 22;
+const MISSING_ZERO_BIT: u32 = 1 << 21;
+const RIGHT_MASK: u32 = (1 << 21) - 1;
 
-impl FlatTree {
-    fn from_json_v1(root: &JsonNode) -> Self {
-        let mut nodes = Vec::new();
-        Self::push_node_v1(root, &mut nodes);
-        Self { nodes }
+impl CompactNode {
+    #[inline(always)]
+    fn leaf(val: f64) -> Self {
+        Self {
+            val: val as f32,
+            meta: LEAF_BIT,
+        }
     }
 
-    fn push_node_v1(node: &JsonNode, out: &mut Vec<FlatNode>) -> u32 {
-        let idx = out.len() as u32;
+    #[inline(always)]
+    fn split(
+        feature: usize,
+        threshold: f64,
+        default_left: bool,
+        missing_zero: bool,
+        right_rel: usize,
+    ) -> Result<Self> {
+        if feature > 255 {
+            bail!("Feature index {feature} exceeds 8-bit compact node limit");
+        }
+        if right_rel > RIGHT_MASK as usize {
+            bail!("Tree size {right_rel} exceeds 21-bit compact node limit");
+        }
+        let mut meta = ((feature as u32) << 23) | (right_rel as u32);
+        if default_left {
+            meta |= DEFAULT_LEFT_BIT;
+        }
+        if missing_zero {
+            meta |= MISSING_ZERO_BIT;
+        }
+        Ok(Self {
+            val: quantize_threshold_le(threshold),
+            meta,
+        })
+    }
+
+    #[inline(always)]
+    fn is_leaf(self) -> bool {
+        (self.meta & LEAF_BIT) != 0
+    }
+
+    #[inline(always)]
+    fn feature(self) -> usize {
+        ((self.meta >> 23) & 0xFF) as usize
+    }
+
+    #[inline(always)]
+    fn default_left(self) -> bool {
+        (self.meta & DEFAULT_LEFT_BIT) != 0
+    }
+
+    #[inline(always)]
+    fn missing_zero(self) -> bool {
+        (self.meta & MISSING_ZERO_BIT) != 0
+    }
+
+    #[inline(always)]
+    fn right_rel(self) -> usize {
+        (self.meta & RIGHT_MASK) as usize
+    }
+}
+
+/// Evaluate a single pre-order tree slice against a 49-feature row (branchless split path
+/// when `missing_zero` is never used in the fold).
+#[inline(always)]
+fn eval_tree_fast(nodes: &[CompactNode], row: &[f32; FEATURE_COLUMNS.len()]) -> f64 {
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: tree offsets are validated during construction.
+        let node = unsafe { *nodes.get_unchecked(idx) };
+        if node.is_leaf() {
+            return node.val as f64;
+        }
+        let v = unsafe { *row.get_unchecked(node.feature()) };
+        // IEEE-754 branchless NaN routing:
+        // - default_left=false: `v <= thr` is false for NaN -> goes right
+        // - default_left=true:  `!(v > thr)` is true for NaN -> goes left
+        let go_left = if node.default_left() {
+            !(v > node.val)
+        } else {
+            v <= node.val
+        };
+        idx = if go_left { idx + 1 } else { node.right_rel() };
+    }
+}
+
+/// Advance one point one step through `nodes` without data-dependent branching (safe on leaves
+/// because `CompactNode::leaf` has `feature = 0`).
+#[inline(always)]
+fn step_fast(node: CompactNode, idx: usize, row: &[f32; FEATURE_COLUMNS.len()]) -> usize {
+    let v = unsafe { *row.get_unchecked(node.feature()) };
+    let gl = if node.default_left() {
+        !(v > node.val)
+    } else {
+        v <= node.val
+    };
+    let next = if gl { idx + 1 } else { node.right_rel() };
+    if node.is_leaf() {
+        idx
+    } else {
+        next
+    }
+}
+
+/// Evaluate 8 independent rows through the same tree slice in branchless lockstep so the CPU
+/// overlaps dependent node/feature loads across 8 points simultaneously.
+#[inline(always)]
+fn eval_tree_8_fast(nodes: &[CompactNode], rows: &[[f32; FEATURE_COLUMNS.len()]; 8]) -> [f64; 8] {
+    let mut idx = [0usize; 8];
+    loop {
+        // SAFETY: tree offsets are validated during construction; leaves stay pinned at their own index.
+        let n0 = unsafe { *nodes.get_unchecked(idx[0]) };
+        let n1 = unsafe { *nodes.get_unchecked(idx[1]) };
+        let n2 = unsafe { *nodes.get_unchecked(idx[2]) };
+        let n3 = unsafe { *nodes.get_unchecked(idx[3]) };
+        let n4 = unsafe { *nodes.get_unchecked(idx[4]) };
+        let n5 = unsafe { *nodes.get_unchecked(idx[5]) };
+        let n6 = unsafe { *nodes.get_unchecked(idx[6]) };
+        let n7 = unsafe { *nodes.get_unchecked(idx[7]) };
+
+        let all_leaves = n0.meta & n1.meta & n2.meta & n3.meta & n4.meta & n5.meta & n6.meta & n7.meta;
+        if (all_leaves & LEAF_BIT) != 0 {
+            return [
+                n0.val as f64,
+                n1.val as f64,
+                n2.val as f64,
+                n3.val as f64,
+                n4.val as f64,
+                n5.val as f64,
+                n6.val as f64,
+                n7.val as f64,
+            ];
+        }
+
+        idx[0] = step_fast(n0, idx[0], &rows[0]);
+        idx[1] = step_fast(n1, idx[1], &rows[1]);
+        idx[2] = step_fast(n2, idx[2], &rows[2]);
+        idx[3] = step_fast(n3, idx[3], &rows[3]);
+        idx[4] = step_fast(n4, idx[4], &rows[4]);
+        idx[5] = step_fast(n5, idx[5], &rows[5]);
+        idx[6] = step_fast(n6, idx[6], &rows[6]);
+        idx[7] = step_fast(n7, idx[7], &rows[7]);
+    }
+}
+
+/// Evaluate a single pre-order tree slice supporting `MissingType::Zero`.
+#[inline(always)]
+fn eval_tree_generic(nodes: &[CompactNode], row: &[f32; FEATURE_COLUMNS.len()]) -> f64 {
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: tree offsets are validated during construction.
+        let node = unsafe { *nodes.get_unchecked(idx) };
+        if node.is_leaf() {
+            return node.val as f64;
+        }
+        let v = unsafe { *row.get_unchecked(node.feature()) };
+        let is_missing = v.is_nan() || (node.missing_zero() && v == 0.0);
+        let go_left = if is_missing {
+            node.default_left()
+        } else {
+            v <= node.val
+        };
+        idx = if go_left { idx + 1 } else { node.right_rel() };
+    }
+}
+
+/// Contiguous arena holding all trees for a single CV fold.
+#[derive(Debug, Clone)]
+pub struct FoldBooster {
+    nodes: Vec<CompactNode>,
+    /// Start/end offsets (`tree_offsets[t]..tree_offsets[t+1]`) into `nodes` for each tree.
+    tree_offsets: Vec<usize>,
+    has_missing_zero: bool,
+}
+
+impl FoldBooster {
+    pub fn num_trees(&self) -> usize {
+        self.tree_offsets.len().saturating_sub(1)
+    }
+
+    fn push_v1_node(
+        node: &JsonNode,
+        feature_map: &[usize],
+        tree_base: usize,
+        out: &mut Vec<CompactNode>,
+    ) -> Result<()> {
         match node {
             JsonNode::Leaf { leaf_value } => {
-                out.push(FlatNode::Leaf(*leaf_value));
+                out.push(CompactNode::leaf(*leaf_value));
             }
             JsonNode::Split {
                 split_feature,
@@ -104,115 +290,138 @@ impl FlatTree {
                 left_child,
                 right_child,
             } => {
-                out.push(FlatNode::Leaf(0.0));
-                let left = Self::push_node_v1(left_child, out);
-                let right = Self::push_node_v1(right_child, out);
-                let missing = match missing_type.as_deref() {
-                    Some("Zero") => MissingMode::Zero,
-                    _ => MissingMode::NaN,
-                };
-                out[idx as usize] = FlatNode::Split {
-                    feature: *split_feature as u16,
-                    threshold: *threshold,
-                    default_left: *default_left,
-                    missing,
-                    left,
-                    right,
-                };
+                let mapped_feat = *feature_map
+                    .get(*split_feature)
+                    .with_context(|| format!("Invalid split_feature index {split_feature}"))?;
+                let pos = out.len();
+                out.push(CompactNode::leaf(0.0)); // placeholder
+                // Pre-order: left child is always at `pos + 1`
+                Self::push_v1_node(left_child, feature_map, tree_base, out)?;
+                let right_rel = out.len() - tree_base;
+                Self::push_v1_node(right_child, feature_map, tree_base, out)?;
+                let missing_zero = matches!(missing_type.as_deref(), Some("Zero"));
+                out[pos] = CompactNode::split(
+                    mapped_feat,
+                    *threshold,
+                    *default_left,
+                    missing_zero,
+                    right_rel,
+                )?;
             }
         }
-        idx
+        Ok(())
     }
 
-    fn from_json_v2(raw_nodes: &[serde_json::Value]) -> Result<Self> {
-        let mut nodes = Vec::with_capacity(raw_nodes.len());
-        for entry in raw_nodes {
-            let arr = entry
-                .as_array()
-                .context("Compact v2 tree node must be a JSON array")?;
-            match arr.len() {
-                1 => {
-                    let val = arr[0].as_f64().context("Invalid v2 leaf value")?;
-                    nodes.push(FlatNode::Leaf(val));
-                }
-                5 => {
-                    let feature = arr[0].as_u64().context("Invalid v2 split feature")? as u16;
-                    let threshold = arr[1].as_f64().context("Invalid v2 threshold")?;
-                    let flags = arr[2].as_u64().context("Invalid v2 flags")?;
-                    let left = arr[3].as_u64().context("Invalid v2 left child")? as u32;
-                    let right = arr[4].as_u64().context("Invalid v2 right child")? as u32;
-                    let default_left = (flags & 1) != 0;
-                    let missing = if (flags & 2) != 0 {
-                        MissingMode::Zero
-                    } else {
-                        MissingMode::NaN
-                    };
-                    nodes.push(FlatNode::Split {
-                        feature,
-                        threshold,
-                        default_left,
-                        missing,
-                        left,
-                        right,
-                    });
-                }
-                other => bail!("Unexpected v2 node tuple length: {other}"),
-            }
+    fn from_v1_trees(trees: &[JsonTreeInfo], feature_map: &[usize]) -> Result<Self> {
+        let mut nodes = Vec::new();
+        let mut tree_offsets = Vec::with_capacity(trees.len() + 1);
+        tree_offsets.push(0);
+        for ti in trees {
+            let base = nodes.len();
+            Self::push_v1_node(&ti.tree_structure, feature_map, base, &mut nodes)?;
+            tree_offsets.push(nodes.len());
         }
-        Ok(Self { nodes })
+        let has_missing_zero = nodes.iter().any(|n| !n.is_leaf() && n.missing_zero());
+        Ok(Self {
+            nodes,
+            tree_offsets,
+            has_missing_zero,
+        })
     }
 
-    #[inline(always)]
-    fn eval(&self, features: &[f32]) -> f64 {
-        let mut idx = 0usize;
-        loop {
-            match self.nodes[idx] {
-                FlatNode::Leaf(val) => return val,
-                FlatNode::Split {
-                    feature,
+    fn push_v2_preorder(
+        raw_nodes: &[serde_json::Value],
+        raw_idx: usize,
+        feature_map: &[usize],
+        tree_base: usize,
+        out: &mut Vec<CompactNode>,
+    ) -> Result<()> {
+        let entry = raw_nodes
+            .get(raw_idx)
+            .with_context(|| format!("v2 child index {raw_idx} out of bounds"))?;
+        let arr = entry
+            .as_array()
+            .context("Compact v2 tree node must be a JSON array")?;
+        match arr.len() {
+            1 => {
+                let val = arr[0].as_f64().context("Invalid v2 leaf value")?;
+                out.push(CompactNode::leaf(val));
+            }
+            5 => {
+                let raw_feat = arr[0].as_u64().context("Invalid v2 split feature")? as usize;
+                let mapped_feat = *feature_map
+                    .get(raw_feat)
+                    .with_context(|| format!("Invalid v2 split feature {raw_feat}"))?;
+                let threshold = arr[1].as_f64().context("Invalid v2 threshold")?;
+                let flags = arr[2].as_u64().context("Invalid v2 flags")?;
+                let left = arr[3].as_u64().context("Invalid v2 left child")? as usize;
+                let right = arr[4].as_u64().context("Invalid v2 right child")? as usize;
+                let default_left = (flags & 1) != 0;
+                let missing_zero = (flags & 2) != 0;
+
+                let pos = out.len();
+                out.push(CompactNode::leaf(0.0));
+                Self::push_v2_preorder(raw_nodes, left, feature_map, tree_base, out)?;
+                let right_rel = out.len() - tree_base;
+                Self::push_v2_preorder(raw_nodes, right, feature_map, tree_base, out)?;
+                out[pos] = CompactNode::split(
+                    mapped_feat,
                     threshold,
                     default_left,
-                    missing,
-                    left,
-                    right,
-                } => {
-                    let v = features[feature as usize] as f64;
-                    let go_left = if v.is_nan() || (missing == MissingMode::Zero && v == 0.0) {
-                        default_left
-                    } else {
-                        v <= threshold
-                    };
-                    idx = if go_left { left as usize } else { right as usize };
-                }
+                    missing_zero,
+                    right_rel,
+                )?;
             }
+            other => bail!("Unexpected v2 node tuple length: {other}"),
         }
+        Ok(())
     }
-}
 
-#[derive(Debug, Clone)]
-pub struct FoldBooster {
-    trees: Vec<FlatTree>,
-}
+    fn from_v2_trees(fold_trees: &[Vec<serde_json::Value>], feature_map: &[usize]) -> Result<Self> {
+        let total_est: usize = fold_trees.iter().map(|t| t.len()).sum();
+        let mut nodes = Vec::with_capacity(total_est);
+        let mut tree_offsets = Vec::with_capacity(fold_trees.len() + 1);
+        tree_offsets.push(0);
+        for raw_nodes in fold_trees {
+            if raw_nodes.is_empty() {
+                bail!("Empty v2 tree");
+            }
+            let base = nodes.len();
+            Self::push_v2_preorder(raw_nodes, 0, feature_map, base, &mut nodes)?;
+            tree_offsets.push(nodes.len());
+        }
+        let has_missing_zero = nodes.iter().any(|n| !n.is_leaf() && n.missing_zero());
+        Ok(Self {
+            nodes,
+            tree_offsets,
+            has_missing_zero,
+        })
+    }
 
-impl FoldBooster {
     #[inline]
-    pub fn predict_proba_row(&self, features: &[f32]) -> f32 {
+    pub fn predict_proba_row(&self, row: &[f32; FEATURE_COLUMNS.len()]) -> f32 {
         let mut raw = 0.0f64;
-        for tree in &self.trees {
-            raw += tree.eval(features);
+        if self.has_missing_zero {
+            for w in self.tree_offsets.windows(2) {
+                raw += eval_tree_generic(&self.nodes[w[0]..w[1]], row);
+            }
+        } else {
+            for w in self.tree_offsets.windows(2) {
+                raw += eval_tree_fast(&self.nodes[w[0]..w[1]], row);
+            }
         }
         (1.0 / (1.0 + (-raw).exp())) as f32
     }
 }
 
-/// Loaded multi-fold LightGBM ensemble ready for parallel inference.
+/// Loaded multi-fold LightGBM ensemble ready for cache-blocked parallel inference.
 #[derive(Debug, Clone)]
 pub struct NoiseModel {
     pub feature_columns: Vec<String>,
     pub recommended_threshold: f32,
     pub folds: Vec<FoldBooster>,
-    /// Mapping from model feature index -> index in `FEATURE_COLUMNS`
-    feature_map: Vec<usize>,
+    /// Unique indices into `FEATURE_COLUMNS` actually needed by this model.
+    active_cols: Vec<usize>,
 }
 
 fn maybe_decompress_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -228,6 +437,18 @@ fn maybe_decompress_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+fn build_feature_map(feature_columns: &[String]) -> Result<Vec<usize>> {
+    let mut feature_map = Vec::with_capacity(feature_columns.len());
+    for col in feature_columns {
+        let pos = FEATURE_COLUMNS
+            .iter()
+            .position(|c| c == col)
+            .with_context(|| format!("Model expects unknown feature column '{col}'"))?;
+        feature_map.push(pos);
+    }
+    Ok(feature_map)
+}
+
 impl NoiseModel {
     pub fn from_json_path(path: &Path) -> Result<Self> {
         let raw = fs::read(path)
@@ -241,33 +462,25 @@ impl NoiseModel {
         let hdr: FormatHeader =
             serde_json::from_slice(&decompressed).context("Missing format_version in model JSON")?;
 
-        let (feature_columns, recommended_threshold, folds) = match hdr.format_version {
+        let (feature_columns, recommended_threshold, folds, feature_map) = match hdr.format_version
+        {
             1 => {
                 let b: JsonModelBundleV1 = serde_json::from_slice(&decompressed)?;
-                let folds = b
-                    .models
-                    .iter()
-                    .map(|fm| FoldBooster {
-                        trees: fm
-                            .tree_info
-                            .iter()
-                            .map(|ti| FlatTree::from_json_v1(&ti.tree_structure))
-                            .collect(),
-                    })
-                    .collect();
-                (b.feature_columns, b.recommended_threshold, folds)
+                let fmap = build_feature_map(&b.feature_columns)?;
+                let mut folds = Vec::with_capacity(b.models.len());
+                for fm in &b.models {
+                    folds.push(FoldBooster::from_v1_trees(&fm.tree_info, &fmap)?);
+                }
+                (b.feature_columns, b.recommended_threshold, folds, fmap)
             }
             2 => {
                 let b: JsonModelBundleV2 = serde_json::from_slice(&decompressed)?;
+                let fmap = build_feature_map(&b.feature_columns)?;
                 let mut folds = Vec::with_capacity(b.folds.len());
                 for fold_trees in &b.folds {
-                    let mut trees = Vec::with_capacity(fold_trees.len());
-                    for raw_nodes in fold_trees {
-                        trees.push(FlatTree::from_json_v2(raw_nodes)?);
-                    }
-                    folds.push(FoldBooster { trees });
+                    folds.push(FoldBooster::from_v2_trees(fold_trees, &fmap)?);
                 }
-                (b.feature_columns, b.recommended_threshold, folds)
+                (b.feature_columns, b.recommended_threshold, folds, fmap)
             }
             other => bail!("Unsupported model format_version: {other}"),
         };
@@ -276,48 +489,91 @@ impl NoiseModel {
             bail!("Model JSON contains zero fold boosters");
         }
 
-        let mut feature_map = Vec::with_capacity(feature_columns.len());
-        for col in &feature_columns {
-            let pos = FEATURE_COLUMNS
-                .iter()
-                .position(|c| c == col)
-                .with_context(|| format!("Model expects unknown feature column '{col}'"))?;
-            feature_map.push(pos);
-        }
+        let mut active_cols = feature_map;
+        active_cols.sort_unstable();
+        active_cols.dedup();
 
         Ok(Self {
             feature_columns,
             recommended_threshold: recommended_threshold as f32,
             folds,
-            feature_map,
+            active_cols,
         })
     }
 
     pub fn total_trees(&self) -> usize {
-        self.folds.iter().map(|f| f.trees.len()).sum()
+        self.folds.iter().map(FoldBooster::num_trees).sum()
     }
 
-    /// Predict noise probability `[0, 1]` for every row of a column-major feature matrix
-    /// (`cols[feat_idx][point_idx]`).
+    /// Predict noise probability `[0, 1]` for the first `n_points` rows of a column-major
+    /// feature matrix (`cols[feat_idx][point_idx]`).
+    ///
+    /// Uses L1-cache-blocked, tree-outer, 4-way unrolled evaluation so both the active tree
+    /// and the active block of 64 point feature rows stay resident in L1 cache.
     pub fn predict_proba_columns(&self, cols: &[Vec<f32>], n_points: usize) -> Vec<f32> {
-        let n_feats = self.feature_map.len();
+        const BLOCK: usize = 64;
+        const NF: usize = FEATURE_COLUMNS.len();
+
+        let mut out = vec![0.0f32; n_points];
         let inv_folds = 1.0f32 / (self.folds.len() as f32);
 
-        (0..n_points)
-            .into_par_iter()
-            .map_init(
-                || vec![f32::NAN; n_feats],
-                |row_buf, i| {
-                    for (dst, &src) in self.feature_map.iter().enumerate() {
-                        row_buf[dst] = cols[src][i];
+        out.par_chunks_mut(BLOCK)
+            .enumerate()
+            .for_each_init(
+                || Box::new([[f32::NAN; NF]; BLOCK]),
+                |rows, (block_idx, out_chunk)| {
+                    let base = block_idx * BLOCK;
+                    let m = out_chunk.len();
+
+                    // Transpose active feature columns for this 64-point block into L1-resident rows
+                    for &c in &self.active_cols {
+                        let src = &cols[c][base..base + m];
+                        for b in 0..m {
+                            rows[b][c] = src[b];
+                        }
                     }
-                    let mut sum_p = 0.0f32;
+
+                    let mut raw = [0.0f64; BLOCK];
                     for fold in &self.folds {
-                        sum_p += fold.predict_proba_row(row_buf);
+                        raw[..m].fill(0.0);
+
+                        for w in fold.tree_offsets.windows(2) {
+                            let tree = &fold.nodes[w[0]..w[1]];
+                            let m8 = m & !7;
+                            let mut b = 0usize;
+                            if !fold.has_missing_zero {
+                                while b < m8 {
+                                    let chunk_rows: &[[f32; NF]; 8] =
+                                        (&rows[b..b + 8]).try_into().unwrap();
+                                    let vals = eval_tree_8_fast(tree, chunk_rows);
+                                    for k in 0..8 {
+                                        raw[b + k] += vals[k];
+                                    }
+                                    b += 8;
+                                }
+                                while b < m {
+                                    raw[b] += eval_tree_fast(tree, &rows[b]);
+                                    b += 1;
+                                }
+                            } else {
+                                while b < m {
+                                    raw[b] += eval_tree_generic(tree, &rows[b]);
+                                    b += 1;
+                                }
+                            }
+                        }
+
+                        for b in 0..m {
+                            out_chunk[b] += (1.0 / (1.0 + (-raw[b]).exp())) as f32;
+                        }
                     }
-                    sum_p * inv_folds
+
+                    for p in out_chunk.iter_mut() {
+                        *p *= inv_folds;
+                    }
                 },
-            )
-            .collect()
+            );
+
+        out
     }
 }

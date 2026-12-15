@@ -109,6 +109,7 @@ fn test_buffered_tile_scoring_writes_valid_noise_prob_vlr() {
         classify_threshold: None,
         feature_params: FeatureParams::default(),
         quiet: true,
+        timings: false,
     };
 
     let reports = score_tiles_batch(&[tile_a.clone(), tile_b.clone()], &out_dir, &model, &opts)
@@ -194,4 +195,157 @@ fn test_extract_features_handles_duplicate_and_quantized_coordinates() {
     // Identical points should have d_k1 == 0.0 and finite rough_hag
     assert_eq!(table.columns[30][0], 0.0);
     assert!(table.rough_hag()[0].is_finite());
+}
+
+#[test]
+fn test_classify_threshold_and_rescore_preserves_extra_bytes() {
+    let tmp = tempdir().unwrap();
+    let in_dir = tmp.path().join("in");
+    let out_dir1 = tmp.path().join("out1");
+    let out_dir2 = tmp.path().join("out2");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let tile = in_dir.join("tile.laz");
+    // Write ground as class 1 and low noise as class 1 so we verify classification overwrite
+    {
+        let mut builder = Builder::from((1, 4));
+        builder.point_format = las::point::Format::new(6).unwrap();
+        builder.point_format.is_compressed = true;
+        builder.transforms.x.offset = 500_000.0;
+        builder.transforms.y.offset = 5_500_000.0;
+        let header = builder.into_header().unwrap();
+        let mut writer = Writer::from_path(&tile, header).unwrap();
+        for r in 0..20 {
+            for c in 0..20 {
+                writer
+                    .write_point(Point {
+                        x: 500_000.0 + (c as f64) * 2.0,
+                        y: 5_500_000.0 + (r as f64) * 2.0,
+                        z: 100.0,
+                        intensity: 1000,
+                        return_number: 1,
+                        number_of_returns: 1,
+                        point_source_id: 1,
+                        gps_time: Some(0.0),
+                        classification: las::point::Classification::new(2).unwrap(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+        }
+        for k in 0..10 {
+            writer
+                .write_point(Point {
+                    x: 500_010.0 + (k as f64) * 2.0,
+                    y: 5_500_010.0,
+                    z: 90.0,
+                    intensity: 100,
+                    return_number: 1,
+                    number_of_returns: 1,
+                    point_source_id: 1,
+                    gps_time: Some(0.0),
+                    classification: las::point::Classification::new(1).unwrap(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        writer.close().unwrap();
+    }
+
+    let model = NoiseModel::from_json_bytes(minimal_model_json().as_bytes()).unwrap();
+    let opts = ScoreOptions {
+        buffer_m: 0.0,
+        skip_existing: false,
+        classify_threshold: Some(0.5),
+        feature_params: FeatureParams::default(),
+        quiet: true,
+        timings: false,
+    };
+
+    score_tiles_batch(&[tile], &out_dir1, &model, &opts).unwrap();
+    let scored1 = out_dir1.join("tile.laz");
+
+    // Re-score the already-scored file to test in-place NoiseProb overwrite path
+    score_tiles_batch(&[scored1.clone()], &out_dir2, &model, &opts).unwrap();
+    let scored2 = out_dir2.join("tile.laz");
+
+    for path in [&scored1, &scored2] {
+        let mut reader = Reader::from_path(path).unwrap();
+        let specs = parse_extra_dims(reader.header());
+        let np_spec = specs
+            .iter()
+            .find(|s| s.name == "NoiseProb")
+            .expect("NoiseProb VLR present");
+        let pd = reader.read_all().unwrap();
+        let mut n_class7 = 0usize;
+        let mut n_class2 = 0usize;
+        for pt_res in pd.points() {
+            let pt = pt_res.unwrap();
+            let p = f32::from_le_bytes(
+                pt.extra_bytes[np_spec.byte_offset..np_spec.byte_offset + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            match u8::from(pt.classification) {
+                7 => {
+                    assert!(p > 0.95);
+                    n_class7 += 1;
+                }
+                2 => {
+                    assert!(p < 0.05);
+                    n_class2 += 1;
+                }
+                other => panic!("unexpected classification {other}"),
+            }
+        }
+        assert_eq!(n_class7, 10);
+        assert_eq!(n_class2, 400);
+    }
+}
+
+#[test]
+fn test_compact_model_nan_and_batch_parity() {
+    // Format v2 tree splitting on feature 23 (`reflectance`) with default_left=true vs false
+    let cols_json = serde_json::to_string(&FEATURE_COLUMNS.to_vec()).unwrap();
+    let json = format!(
+        r#"{{
+          "format_version": 2,
+          "feature_columns": {cols_json},
+          "recommended_threshold": 0.5,
+          "folds": [
+            [
+              [[23, 0.0, 1, 1, 2], [2.0], [-2.0]],
+              [[23, 0.0, 0, 1, 2], [1.0], [-1.0]]
+            ]
+          ]
+        }}"#
+    );
+    let model = NoiseModel::from_json_bytes(json.as_bytes()).unwrap();
+
+    // 135 points (> 64 block + non-multiple of 8 remainder) mixing finite and NaN values
+    let n = 135usize;
+    let mut cols = vec![vec![0.0f32; n]; FEATURE_COLUMNS.len()];
+    for i in 0..n {
+        cols[23][i] = match i % 3 {
+            0 => -1.0,
+            1 => 1.0,
+            _ => f32::NAN,
+        };
+    }
+
+    let probs = model.predict_proba_columns(&cols, n);
+    let sig = |x: f64| (1.0 / (1.0 + (-x).exp())) as f32;
+    for i in 0..n {
+        let expected = match i % 3 {
+            0 => sig(3.0),  // left + left = +2 + +1
+            1 => sig(-3.0), // right + right = -2 + -1
+            _ => sig(1.0),  // NaN: default_left=true (+2) + default_left=false (-1) = +1
+        };
+        assert!(
+            (probs[i] - expected).abs() < 1e-6,
+            "mismatch at i={i}: got {}, expected {}",
+            probs[i],
+            expected
+        );
+    }
 }

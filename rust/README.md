@@ -48,6 +48,7 @@ Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and
 | `--skip-existing` | `false` | Skip tiles whose output file already exists in `--out-dir` |
 | `--threads <N>` | all CPUs | Cap Rayon worker threads |
 | `-q, --quiet` | `false` | Suppress progress bar and summary messages |
+| `--timings` | `false` | Print per-stage timing breakdown for each tile and a batch summary |
 
 ### Global Flags
 

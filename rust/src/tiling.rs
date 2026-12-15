@@ -1,13 +1,14 @@
 //! Spatial tile indexing (`rstar`) and buffered batch scoring across directories of LAS/LAZ tiles.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use rstar::{RTree, RTreeObject, AABB};
 use walkdir::WalkDir;
 
-use crate::features::{extract_features, FeatureParams};
+use crate::features::{extract_features_timed, FeatureParams, FeatureTimings};
 use crate::las_io::{read_buffered_tile, read_tile_bounds, write_noise_prob_las, TileBounds};
 use crate::model::NoiseModel;
 
@@ -36,6 +37,28 @@ pub struct ScoreOptions {
     pub classify_threshold: Option<f32>,
     pub feature_params: FeatureParams,
     pub quiet: bool,
+    pub timings: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TileTimings {
+    pub read: Duration,
+    pub features: FeatureTimings,
+    pub predict: Duration,
+    pub write: Duration,
+}
+
+impl TileTimings {
+    pub fn total(&self) -> Duration {
+        self.read + self.features.total() + self.predict + self.write
+    }
+
+    pub fn add_assign(&mut self, other: &Self) {
+        self.read += other.read;
+        self.features.add_assign(&other.features);
+        self.predict += other.predict;
+        self.write += other.write;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +70,7 @@ pub struct TileScoreReport {
     pub n_above_recommended: usize,
     pub max_prob: f32,
     pub skipped: bool,
+    pub timings: TileTimings,
 }
 
 /// Collect `.las` and `.laz` files from a mix of files and directories.
@@ -141,6 +165,7 @@ pub fn score_tiles_batch(
                 n_above_recommended: 0,
                 max_prob: 0.0,
                 skipped: true,
+                timings: TileTimings::default(),
             });
             continue;
         }
@@ -167,12 +192,19 @@ pub fn score_tiles_batch(
             Vec::new()
         };
 
+        let t_read = Instant::now();
         let (cloud, core_count) = read_buffered_tile(&tile.path, &neighbor_paths, opts.buffer_m)?;
-        let feats = extract_features(&cloud, &opts.feature_params);
-        // Score ONLY the core tile's points (indices 0..core_count) using buffered features!
+        let read_dur = t_read.elapsed();
+
+        let (feats, feat_timings) =
+            extract_features_timed(&cloud, core_count, &opts.feature_params);
+
+        let t_pred = Instant::now();
         let probs = model.predict_proba_columns(&feats.columns, core_count);
+        let pred_dur = t_pred.elapsed();
         let core_hag = &feats.rough_hag()[..core_count];
 
+        let t_write = Instant::now();
         write_noise_prob_las(
             &tile.path,
             &out_path,
@@ -180,6 +212,37 @@ pub fn score_tiles_batch(
             Some(core_hag),
             opts.classify_threshold,
         )?;
+        let write_dur = t_write.elapsed();
+
+        let tile_timings = TileTimings {
+            read: read_dur,
+            features: feat_timings,
+            predict: pred_dur,
+            write: write_dur,
+        };
+
+        if opts.timings && !opts.quiet {
+            let f = &tile_timings.features;
+            pb.println(format!(
+                "[timings] {} ({} core / {} total pts): total={:.2}s | read={:.2}s meta_grid={:.2}s elm={:.2}s smrf={:.2}s cluster={:.2}s extra={:.2}s knn_build={:.2}s knn_cov={:.2}s radius={:.2}s xswath={:.2}s predict={:.2}s write={:.2}s",
+                file_name.to_string_lossy(),
+                core_count,
+                cloud.len(),
+                tile_timings.total().as_secs_f64(),
+                tile_timings.read.as_secs_f64(),
+                f.meta_grid.as_secs_f64(),
+                f.elm.as_secs_f64(),
+                f.smrf_hag.as_secs_f64(),
+                f.cluster.as_secs_f64(),
+                f.extra_dims.as_secs_f64(),
+                f.knn_build.as_secs_f64(),
+                f.knn_cov.as_secs_f64(),
+                f.radius.as_secs_f64(),
+                f.cross_swath.as_secs_f64(),
+                tile_timings.predict.as_secs_f64(),
+                tile_timings.write.as_secs_f64(),
+            ));
+        }
 
         let thr = opts
             .classify_threshold
@@ -195,6 +258,7 @@ pub fn score_tiles_batch(
             n_above_recommended: n_above,
             max_prob: max_p,
             skipped: false,
+            timings: tile_timings,
         });
         pb.inc(1);
     }

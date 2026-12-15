@@ -422,40 +422,51 @@ pub fn write_noise_prob_las(
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut writer = Writer::from_path(out_path, out_header)
+    let mut writer = Writer::from_path(out_path, out_header.clone())
         .with_context(|| format!("Failed to create output LAS/LAZ {}", out_path.display()))?;
 
-    let mut pd = PointDataBuilder::new().for_header(&in_header).build();
-    let mut i = 0usize;
-    while reader.fill_points(READ_CHUNK_SIZE, &mut pd)? > 0 {
-        for pt_res in pd.points() {
-            let mut pt = pt_res?;
-            let p = probs[i];
-            let bytes = p.to_le_bytes();
+    let mut in_pd = PointDataBuilder::new().for_header(&in_header).build();
+    let mut out_pd = PointDataBuilder::new().for_header(&out_header).build();
+    let in_rec_len = in_pd.record_len();
+    let out_rec_len = out_pd.record_len();
+    let in_extra_bytes = in_header.point_format().extra_bytes as usize;
+    let base_rec_len = in_rec_len - in_extra_bytes;
+    let np_rec_offset = match (&existing_np, append_offset) {
+        (Some(np), _) => base_rec_len + np.byte_offset,
+        (None, Some(off)) => base_rec_len + off,
+        (None, None) => unreachable!(),
+    };
+    let is_extended = out_header.point_format().is_extended;
 
-            if let Some(ref np) = existing_np {
-                if pt.extra_bytes.len() >= np.byte_offset + 4 {
-                    pt.extra_bytes[np.byte_offset..np.byte_offset + 4].copy_from_slice(&bytes);
-                }
-            } else if let Some(off) = append_offset {
-                if pt.extra_bytes.len() < off {
-                    pt.extra_bytes.resize(off, 0);
-                }
-                pt.extra_bytes.truncate(off);
-                pt.extra_bytes.extend_from_slice(&bytes);
-            }
+    let mut i = 0usize;
+    while reader.fill_points(READ_CHUNK_SIZE, &mut in_pd)? > 0 {
+        let cnt = in_pd.len();
+        let in_bytes = in_pd.raw_bytes();
+        let out_bytes = out_pd.resize_for(cnt);
+
+        for k in 0..cnt {
+            let src = &in_bytes[k * in_rec_len..(k + 1) * in_rec_len];
+            let dst = &mut out_bytes[k * out_rec_len..(k + 1) * out_rec_len];
+            dst[..in_rec_len].copy_from_slice(src);
+
+            let p = probs[i];
+            dst[np_rec_offset..np_rec_offset + 4].copy_from_slice(&p.to_le_bytes());
 
             if let Some(thr) = classify_threshold {
                 if p >= thr {
                     let hag = rough_hag.map_or(0.0, |h| h[i]);
                     let code = if hag <= 0.0 { 7u8 } else { 18u8 };
-                    pt.classification = las::point::Classification::new(code)?;
+                    if is_extended {
+                        dst[16] = code;
+                    } else {
+                        dst[15] = (dst[15] & 0b1110_0000) | (code & 0b0001_1111);
+                    }
                 }
             }
-
-            writer.write_point(pt)?;
             i += 1;
         }
+
+        writer.write_points(&out_pd)?;
     }
     writer.close()?;
     Ok(())

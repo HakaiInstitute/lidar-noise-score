@@ -8,7 +8,9 @@ use clap::{Parser, Subcommand};
 use lidar_noise_score::features::{extract_features, FeatureParams, FEATURE_COLUMNS};
 use lidar_noise_score::las_io::read_buffered_tile;
 use lidar_noise_score::model::NoiseModel;
-use lidar_noise_score::tiling::{discover_las_files, score_tiles_batch, ScoreOptions};
+use lidar_noise_score::tiling::{
+    discover_las_files, score_tiles_batch, ScoreOptions, TileTimings,
+};
 
 const VERSION: &str = match option_env!("LNS_VERSION") {
     Some(v) if !v.is_empty() => v,
@@ -69,6 +71,10 @@ enum Commands {
         /// Suppress progress bar output.
         #[arg(short, long)]
         quiet: bool,
+
+        /// Print per-stage timing breakdown for each tile and a batch summary.
+        #[arg(long)]
+        timings: bool,
     },
 
     /// Inspect an exported model bundle (.json.gz or .json).
@@ -113,6 +119,7 @@ fn main() -> Result<()> {
             recursive,
             skip_existing,
             quiet,
+            timings,
         } => {
             let loaded_model = NoiseModel::from_json_path(&model)?;
             let files = discover_las_files(&inputs, recursive)?;
@@ -135,6 +142,7 @@ fn main() -> Result<()> {
                     ..FeatureParams::default()
                 },
                 quiet,
+                timings,
             };
 
             let reports = score_tiles_batch(&files, &out_dir, &loaded_model, &opts)?;
@@ -152,6 +160,29 @@ fn main() -> Result<()> {
                     reports.len(),
                     out_dir.display()
                 );
+                if timings && scored > 0 {
+                    let mut sum = TileTimings::default();
+                    for r in reports.iter().filter(|r| !r.skipped) {
+                        sum.add_assign(&r.timings);
+                    }
+                    let f = &sum.features;
+                    eprintln!(
+                        "Timing summary ({scored} tiles): total={:.2}s | read={:.2}s meta_grid={:.2}s elm={:.2}s smrf={:.2}s cluster={:.2}s extra={:.2}s knn_build={:.2}s knn_cov={:.2}s radius={:.2}s xswath={:.2}s predict={:.2}s write={:.2}s",
+                        sum.total().as_secs_f64(),
+                        sum.read.as_secs_f64(),
+                        f.meta_grid.as_secs_f64(),
+                        f.elm.as_secs_f64(),
+                        f.smrf_hag.as_secs_f64(),
+                        f.cluster.as_secs_f64(),
+                        f.extra_dims.as_secs_f64(),
+                        f.knn_build.as_secs_f64(),
+                        f.knn_cov.as_secs_f64(),
+                        f.radius.as_secs_f64(),
+                        f.cross_swath.as_secs_f64(),
+                        sum.predict.as_secs_f64(),
+                        sum.write.as_secs_f64(),
+                    );
+                }
             }
         }
 
