@@ -23,9 +23,10 @@ Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and
 .\lns.exe score C:\data\tiles -m C:\models\model.json -o C:\data\scored --classify-threshold 0.5
 ```
 
-### Inspect a model bundle
+### Print version & inspect a model bundle
 
 ```powershell
+.\lns.exe --version
 .\lns.exe info C:\models\model.json
 ```
 

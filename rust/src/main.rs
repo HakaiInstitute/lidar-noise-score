@@ -10,10 +10,15 @@ use lidar_noise_score::las_io::read_buffered_tile;
 use lidar_noise_score::model::NoiseModel;
 use lidar_noise_score::tiling::{discover_las_files, score_tiles_batch, ScoreOptions};
 
+const VERSION: &str = match option_env!("LNS_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser)]
 #[command(
     name = "lns",
-    version,
+    version = VERSION,
     about = "Score aerial LiDAR LAS/LAZ tiles with a LightGBM model and write a NoiseProb ExtraBytes VLR."
 )]
 struct Cli {
