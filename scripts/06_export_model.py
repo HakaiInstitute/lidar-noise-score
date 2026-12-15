@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Export a trained NoiseModelBundle (.joblib) to portable LightGBM JSON for the Rust CLI."""
+"""Export a trained NoiseModelBundle (.joblib) to compact LightGBM JSON (.json or .json.gz) for `lns`."""
 
 from __future__ import annotations
 
+import gzip
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -16,42 +17,86 @@ from lidar_noise.model import NoiseModelBundle
 console = Console()
 
 
+def _flatten_tree(root: dict) -> list[list]:
+    """Flatten a LightGBM tree dict into compact inference-only node tuples.
+
+    - Leaf:  [leaf_value]
+    - Split: [split_feature, threshold, flags, left_idx, right_idx]
+      where flags bit 0 = default_left, bit 1 = missing_type == "Zero".
+    """
+    nodes: list[list] = []
+
+    def _visit(node: dict) -> int:
+        idx = len(nodes)
+        if "leaf_value" in node:
+            nodes.append([float(node["leaf_value"])])
+            return idx
+
+        nodes.append([])  # placeholder
+        left = _visit(node["left_child"])
+        right = _visit(node["right_child"])
+        flags = (1 if node.get("default_left", True) else 0) | (
+            2 if node.get("missing_type") == "Zero" else 0
+        )
+        nodes[idx] = [
+            int(node["split_feature"]),
+            float(node["threshold"]),
+            flags,
+            left,
+            right,
+        ]
+        return idx
+
+    _visit(root)
+    return nodes
+
+
 def export_bundle_to_json(bundle: NoiseModelBundle, out_path: Path) -> dict:
-    """Serialize LightGBM fold boosters + feature schema to a self-contained JSON file."""
-    trees_per_fold = []
+    """Serialize LightGBM fold boosters + feature schema to compact format v2 JSON (gzip if .gz)."""
+    folds_compact = []
     for model in bundle.models:
         dump = model.booster_.dump_model()
-        trees_per_fold.append(
-            {
-                "num_features": int(dump["max_feature_idx"]) + 1,
-                "tree_info": dump["tree_info"],
-            }
-        )
+        trees = [_flatten_tree(ti["tree_structure"]) for ti in dump["tree_info"]]
+        folds_compact.append(trees)
 
     payload = {
-        "format_version": 1,
+        "format_version": 2,
         "feature_columns": list(bundle.feature_columns),
         "recommended_threshold": float(bundle.recommended_threshold),
         "config": asdict(bundle.config),
-        "metrics": {k: (None if (isinstance(v, float) and np.isnan(v)) else v) for k, v in bundle.metrics.items()},
-        "models": trees_per_fold,
+        "metrics": {
+            k: (None if (isinstance(v, float) and np.isnan(v)) else v)
+            for k, v in bundle.metrics.items()
+        },
+        "folds": folds_compact,
     }
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w") as f:
-        json.dump(payload, f)
+    raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if out_path.suffix.lower() == ".gz":
+        with gzip.open(out_path, "wb", compresslevel=9) as f:
+            f.write(raw_bytes)
+    else:
+        out_path.write_bytes(raw_bytes)
     return payload
 
 
 @click.command()
 @click.option("--model", "model_path", type=click.Path(path_type=Path, exists=True), required=True)
-@click.option("--output", "out_path", type=click.Path(path_type=Path), required=True)
+@click.option(
+    "--output",
+    "out_path",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="Output path (.json.gz recommended for smallest size, or plain .json).",
+)
 def main(model_path: Path, out_path: Path) -> None:
     bundle = NoiseModelBundle.load(model_path)
     payload = export_bundle_to_json(bundle, out_path)
     size_kb = out_path.stat().st_size / 1024.0
-    n_trees = sum(len(m["tree_info"]) for m in payload["models"])
+    n_trees = sum(len(trees) for trees in payload["folds"])
     console.print(
-        f"Exported [bold]{len(payload['models'])}[/bold] fold models "
+        f"Exported [bold]{len(payload['folds'])}[/bold] fold models "
         f"([bold]{n_trees}[/bold] total trees, {size_kb:.1f} KiB) -> [green]{out_path}[/green]"
     )
 

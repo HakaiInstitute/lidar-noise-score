@@ -8,26 +8,26 @@ No Python, Conda/Pixi, PDAL, or Docker installation is required to run `lns`.
 
 ## Quick Start (Windows / macOS / Linux)
 
-Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and matching `model.json` from the repository's **GitHub Releases** page (or your team's shared drive).
+Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and matching `model.json.gz` (or plain `model.json`) from the repository's **GitHub Releases** page (or your team's shared drive).
 
 ### Score a folder of LAZ tiles (Windows PowerShell)
 
 ```powershell
 # Adds NoiseProb ExtraBytes VLR to every tile without modifying Classification
-.\lns.exe score C:\data\tiles --model C:\models\model.json --out-dir C:\data\scored
+.\lns.exe score C:\data\tiles --model C:\models\model.json.gz --out-dir C:\data\scored
 
 # Resumable batch run (skip already-scored tiles) with explicit thread cap
-.\lns.exe score C:\data\tiles -m C:\models\model.json -o C:\data\scored --skip-existing --threads 8
+.\lns.exe score C:\data\tiles -m C:\models\model.json.gz -o C:\data\scored --skip-existing --threads 8
 
 # Optional: also classify points >= threshold as Class 7 (low) or Class 18 (high)
-.\lns.exe score C:\data\tiles -m C:\models\model.json -o C:\data\scored --classify-threshold 0.5
+.\lns.exe score C:\data\tiles -m C:\models\model.json.gz -o C:\data\scored --classify-threshold 0.5
 ```
 
 ### Print version & inspect a model bundle
 
 ```powershell
 .\lns.exe --version
-.\lns.exe info C:\models\model.json
+.\lns.exe info C:\models\model.json.gz
 ```
 
 ---

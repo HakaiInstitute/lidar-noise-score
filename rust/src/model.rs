@@ -1,18 +1,18 @@
-//! Pure-Rust LightGBM binary ensemble evaluator loaded from `06_export_model.py` JSON.
+//! Pure-Rust LightGBM binary ensemble evaluator loaded from `06_export_model.py` JSON (.json or .json.gz).
 
-use std::fs::File;
-use std::io::BufReader;
+use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use flate2::read::GzDecoder;
 use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::features::FEATURE_COLUMNS;
 
 #[derive(Debug, Deserialize)]
-struct JsonModelBundle {
-    format_version: u32,
+struct JsonModelBundleV1 {
     feature_columns: Vec<String>,
     recommended_threshold: f64,
     models: Vec<JsonFoldModel>,
@@ -45,6 +45,19 @@ enum JsonNode {
     },
 }
 
+/// Compact format v2: each node is either `[leaf_value]` or `[feat, threshold, flags, left, right]`.
+#[derive(Debug, Deserialize)]
+struct JsonModelBundleV2 {
+    feature_columns: Vec<String>,
+    recommended_threshold: f64,
+    folds: Vec<Vec<Vec<serde_json::Value>>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FormatHeader {
+    format_version: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MissingMode {
     NaN,
@@ -71,13 +84,13 @@ struct FlatTree {
 }
 
 impl FlatTree {
-    fn from_json(root: &JsonNode) -> Self {
+    fn from_json_v1(root: &JsonNode) -> Self {
         let mut nodes = Vec::new();
-        Self::push_node(root, &mut nodes);
+        Self::push_node_v1(root, &mut nodes);
         Self { nodes }
     }
 
-    fn push_node(node: &JsonNode, out: &mut Vec<FlatNode>) -> u32 {
+    fn push_node_v1(node: &JsonNode, out: &mut Vec<FlatNode>) -> u32 {
         let idx = out.len() as u32;
         match node {
             JsonNode::Leaf { leaf_value } => {
@@ -91,10 +104,9 @@ impl FlatTree {
                 left_child,
                 right_child,
             } => {
-                // Placeholder updated once children are flattened
                 out.push(FlatNode::Leaf(0.0));
-                let left = Self::push_node(left_child, out);
-                let right = Self::push_node(right_child, out);
+                let left = Self::push_node_v1(left_child, out);
+                let right = Self::push_node_v1(right_child, out);
                 let missing = match missing_type.as_deref() {
                     Some("Zero") => MissingMode::Zero,
                     _ => MissingMode::NaN,
@@ -110,6 +122,44 @@ impl FlatTree {
             }
         }
         idx
+    }
+
+    fn from_json_v2(raw_nodes: &[serde_json::Value]) -> Result<Self> {
+        let mut nodes = Vec::with_capacity(raw_nodes.len());
+        for entry in raw_nodes {
+            let arr = entry
+                .as_array()
+                .context("Compact v2 tree node must be a JSON array")?;
+            match arr.len() {
+                1 => {
+                    let val = arr[0].as_f64().context("Invalid v2 leaf value")?;
+                    nodes.push(FlatNode::Leaf(val));
+                }
+                5 => {
+                    let feature = arr[0].as_u64().context("Invalid v2 split feature")? as u16;
+                    let threshold = arr[1].as_f64().context("Invalid v2 threshold")?;
+                    let flags = arr[2].as_u64().context("Invalid v2 flags")?;
+                    let left = arr[3].as_u64().context("Invalid v2 left child")? as u32;
+                    let right = arr[4].as_u64().context("Invalid v2 right child")? as u32;
+                    let default_left = (flags & 1) != 0;
+                    let missing = if (flags & 2) != 0 {
+                        MissingMode::Zero
+                    } else {
+                        MissingMode::NaN
+                    };
+                    nodes.push(FlatNode::Split {
+                        feature,
+                        threshold,
+                        default_left,
+                        missing,
+                        left,
+                        right,
+                    });
+                }
+                other => bail!("Unexpected v2 node tuple length: {other}"),
+            }
+        }
+        Ok(Self { nodes })
     }
 
     #[inline(always)]
@@ -165,31 +215,69 @@ pub struct NoiseModel {
     feature_map: Vec<usize>,
 }
 
+fn maybe_decompress_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        let mut decoder = GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .context("Failed to gunzip model file")?;
+        Ok(out)
+    } else {
+        Ok(bytes.to_vec())
+    }
+}
+
 impl NoiseModel {
     pub fn from_json_path(path: &Path) -> Result<Self> {
-        let file = File::open(path)
-            .with_context(|| format!("Failed to open model JSON {}", path.display()))?;
-        let bundle: JsonModelBundle = serde_json::from_reader(BufReader::new(file))
-            .with_context(|| format!("Failed to parse model JSON {}", path.display()))?;
-        Self::from_bundle(bundle)
+        let raw = fs::read(path)
+            .with_context(|| format!("Failed to read model file {}", path.display()))?;
+        Self::from_json_bytes(&raw)
+            .with_context(|| format!("Failed to parse model {}", path.display()))
     }
 
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
-        let bundle: JsonModelBundle =
-            serde_json::from_slice(bytes).context("Failed to parse embedded model JSON")?;
-        Self::from_bundle(bundle)
-    }
+        let decompressed = maybe_decompress_gzip(bytes)?;
+        let hdr: FormatHeader =
+            serde_json::from_slice(&decompressed).context("Missing format_version in model JSON")?;
 
-    fn from_bundle(bundle: JsonModelBundle) -> Result<Self> {
-        if bundle.format_version != 1 {
-            bail!("Unsupported model format_version: {}", bundle.format_version);
-        }
-        if bundle.models.is_empty() {
+        let (feature_columns, recommended_threshold, folds) = match hdr.format_version {
+            1 => {
+                let b: JsonModelBundleV1 = serde_json::from_slice(&decompressed)?;
+                let folds = b
+                    .models
+                    .iter()
+                    .map(|fm| FoldBooster {
+                        trees: fm
+                            .tree_info
+                            .iter()
+                            .map(|ti| FlatTree::from_json_v1(&ti.tree_structure))
+                            .collect(),
+                    })
+                    .collect();
+                (b.feature_columns, b.recommended_threshold, folds)
+            }
+            2 => {
+                let b: JsonModelBundleV2 = serde_json::from_slice(&decompressed)?;
+                let mut folds = Vec::with_capacity(b.folds.len());
+                for fold_trees in &b.folds {
+                    let mut trees = Vec::with_capacity(fold_trees.len());
+                    for raw_nodes in fold_trees {
+                        trees.push(FlatTree::from_json_v2(raw_nodes)?);
+                    }
+                    folds.push(FoldBooster { trees });
+                }
+                (b.feature_columns, b.recommended_threshold, folds)
+            }
+            other => bail!("Unsupported model format_version: {other}"),
+        };
+
+        if folds.is_empty() {
             bail!("Model JSON contains zero fold boosters");
         }
 
-        let mut feature_map = Vec::with_capacity(bundle.feature_columns.len());
-        for col in &bundle.feature_columns {
+        let mut feature_map = Vec::with_capacity(feature_columns.len());
+        for col in &feature_columns {
             let pos = FEATURE_COLUMNS
                 .iter()
                 .position(|c| c == col)
@@ -197,21 +285,9 @@ impl NoiseModel {
             feature_map.push(pos);
         }
 
-        let folds = bundle
-            .models
-            .iter()
-            .map(|fm| FoldBooster {
-                trees: fm
-                    .tree_info
-                    .iter()
-                    .map(|ti| FlatTree::from_json(&ti.tree_structure))
-                    .collect(),
-            })
-            .collect();
-
         Ok(Self {
-            feature_columns: bundle.feature_columns,
-            recommended_threshold: bundle.recommended_threshold as f32,
+            feature_columns,
+            recommended_threshold: recommended_threshold as f32,
             folds,
             feature_map,
         })

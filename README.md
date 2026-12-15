@@ -180,13 +180,15 @@ For teammates who don't have Python, Pixi, PDAL, or Docker installed (especially
 
 > **Privacy note:** `rust/Cargo.toml` sets `publish = false`—nothing is published to crates.io. Release binaries and exported `model.json` files are distributed via **private GitHub Releases** (keeping `models/` out of git history) or an internal shared drive.
 
-### 1. Export your trained model to portable JSON
+### 1. Export your trained model to compact gzipped JSON
 
 ```bash
 pixi run export-model \
   --model models/stage1_targeted/model.joblib \
-  --output models/stage1_targeted/model.json
+  --output models/stage1_targeted/model.json.gz
 ```
+
+*(Strips unused training diagnostics and flattens trees into compact inference arrays; `.json.gz` is typically ~20–40× smaller than raw LightGBM `dump_model()` JSON. Plain `.json` also works.)*
 
 ### 2. Cut a GitHub Release (builds Windows `.exe` and Linux binaries)
 
@@ -194,27 +196,27 @@ pixi run export-model \
 git tag v0.1.0
 git push --tags
 # Once the "Build CLI Binaries" Action finishes, attach your exported model to the release:
-gh release upload v0.1.0 models/stage1_targeted/model.json
+gh release upload v0.1.0 models/stage1_targeted/model.json.gz
 ```
 
 Or build locally with `cd rust && cargo build --release`.
 
 ### 3. Team Usage
 
-Give your team `lns.exe` + `model.json` (see [rust/README.md](rust/README.md) for full CLI reference):
+Give your team `lns.exe` + `model.json.gz` (see [rust/README.md](rust/README.md) for full CLI reference):
 
 ```powershell
 # Score a whole folder of tiles (adds float32 NoiseProb ExtraBytes VLR, preserves CRS/Riegl VLRs)
-lns.exe score C:\data\tiles --model C:\models\model.json --out-dir C:\data\scored --buffer 20
+lns.exe score C:\data\tiles --model C:\models\model.json.gz --out-dir C:\data\scored --buffer 20
 
 # Resumable batch run (skip already-scored tiles) and cap threads if desired
-lns.exe score C:\data\tiles -m model.json -o C:\data\scored --skip-existing --threads 8
+lns.exe score C:\data\tiles -m model.json.gz -o C:\data\scored --skip-existing --threads 8
 
 # Optional: also classify Class 7 (low) / Class 18 (high) above a threshold
-lns.exe score C:\data\tiles -m model.json -o C:\data\scored --classify-threshold 0.5
+lns.exe score C:\data\tiles -m model.json.gz -o C:\data\scored --classify-threshold 0.5
 
 # Inspect a model bundle
-lns.exe info model.json
+lns.exe info model.json.gz
 ```
 
 ---
