@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
-use las::{Builder, Header, Point, Reader, Vlr, Writer};
+use las::{Builder, Header, Point, PointDataBuilder, Reader, Vlr, Writer};
+
+const READ_CHUNK_SIZE: u64 = 250_000;
 
 const EXTRA_BYTES_USER_ID: &str = "LASF_Spec";
 const EXTRA_BYTES_RECORD_ID: u16 = 4;
@@ -284,17 +286,24 @@ pub fn read_buffered_tile(
         cloud.pulse_width = Some(Vec::with_capacity(n_core));
     }
 
-    for pt_res in reader.points() {
-        let pt = pt_res.with_context(|| format!("Read error in {}", core_path.display()))?;
-        push_point(
-            &mut cloud,
-            &pt,
-            refl_spec,
-            amp_spec,
-            dev_spec,
-            pw_spec,
-            has_scan_channel,
-        );
+    let mut pd = PointDataBuilder::new().for_header(&header).build();
+    while reader
+        .fill_points(READ_CHUNK_SIZE, &mut pd)
+        .with_context(|| format!("Read error in {}", core_path.display()))?
+        > 0
+    {
+        for pt_res in pd.points() {
+            let pt = pt_res.with_context(|| format!("Read error in {}", core_path.display()))?;
+            push_point(
+                &mut cloud,
+                &pt,
+                refl_spec,
+                amp_spec,
+                dev_spec,
+                pw_spec,
+                has_scan_channel,
+            );
+        }
     }
     let core_count = cloud.len();
 
@@ -316,11 +325,18 @@ pub fn read_buffered_tile(
             let nb_pw = find_extra(&nb_specs, &["Pulse width", "PulseWidth", "Pulse_Width"]);
             let nb_sc = nb_header.point_format().is_extended;
 
-            for pt_res in nb_reader.points() {
-                let pt = pt_res
-                    .with_context(|| format!("Read error in neighbor {}", nb_path.display()))?;
-                if pt.x >= bx_min && pt.x <= bx_max && pt.y >= by_min && pt.y <= by_max {
-                    push_point(&mut cloud, &pt, nb_refl, nb_amp, nb_dev, nb_pw, nb_sc);
+            let mut nb_pd = PointDataBuilder::new().for_header(&nb_header).build();
+            while nb_reader
+                .fill_points(READ_CHUNK_SIZE, &mut nb_pd)
+                .with_context(|| format!("Read error in neighbor {}", nb_path.display()))?
+                > 0
+            {
+                for pt_res in nb_pd.points() {
+                    let pt = pt_res
+                        .with_context(|| format!("Read error in neighbor {}", nb_path.display()))?;
+                    if pt.x >= bx_min && pt.x <= bx_max && pt.y >= by_min && pt.y <= by_max {
+                        push_point(&mut cloud, &pt, nb_refl, nb_amp, nb_dev, nb_pw, nb_sc);
+                    }
                 }
             }
         }
@@ -409,32 +425,37 @@ pub fn write_noise_prob_las(
     let mut writer = Writer::from_path(out_path, out_header)
         .with_context(|| format!("Failed to create output LAS/LAZ {}", out_path.display()))?;
 
-    for (i, pt_res) in reader.points().enumerate() {
-        let mut pt = pt_res?;
-        let p = probs[i];
-        let bytes = p.to_le_bytes();
+    let mut pd = PointDataBuilder::new().for_header(&in_header).build();
+    let mut i = 0usize;
+    while reader.fill_points(READ_CHUNK_SIZE, &mut pd)? > 0 {
+        for pt_res in pd.points() {
+            let mut pt = pt_res?;
+            let p = probs[i];
+            let bytes = p.to_le_bytes();
 
-        if let Some(ref np) = existing_np {
-            if pt.extra_bytes.len() >= np.byte_offset + 4 {
-                pt.extra_bytes[np.byte_offset..np.byte_offset + 4].copy_from_slice(&bytes);
+            if let Some(ref np) = existing_np {
+                if pt.extra_bytes.len() >= np.byte_offset + 4 {
+                    pt.extra_bytes[np.byte_offset..np.byte_offset + 4].copy_from_slice(&bytes);
+                }
+            } else if let Some(off) = append_offset {
+                if pt.extra_bytes.len() < off {
+                    pt.extra_bytes.resize(off, 0);
+                }
+                pt.extra_bytes.truncate(off);
+                pt.extra_bytes.extend_from_slice(&bytes);
             }
-        } else if let Some(off) = append_offset {
-            if pt.extra_bytes.len() < off {
-                pt.extra_bytes.resize(off, 0);
+
+            if let Some(thr) = classify_threshold {
+                if p >= thr {
+                    let hag = rough_hag.map_or(0.0, |h| h[i]);
+                    let code = if hag <= 0.0 { 7u8 } else { 18u8 };
+                    pt.classification = las::point::Classification::new(code)?;
+                }
             }
-            pt.extra_bytes.truncate(off);
-            pt.extra_bytes.extend_from_slice(&bytes);
+
+            writer.write_point(pt)?;
+            i += 1;
         }
-
-        if let Some(thr) = classify_threshold {
-            if p >= thr {
-                let hag = rough_hag.map_or(0.0, |h| h[i]);
-                let code = if hag <= 0.0 { 7u8 } else { 18u8 };
-                pt.classification = las::point::Classification::new(code)?;
-            }
-        }
-
-        writer.write_point(pt)?;
     }
     writer.close()?;
     Ok(())

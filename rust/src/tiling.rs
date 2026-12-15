@@ -159,7 +159,7 @@ pub fn score_tiles_batch(
                 ],
             );
             rtree
-                .locate_in_envelope_intersecting(&query_env)
+                .locate_in_envelope_intersecting(query_env)
                 .filter(|nb| nb.idx != tile.idx)
                 .map(|nb| nb.path.as_path())
                 .collect()

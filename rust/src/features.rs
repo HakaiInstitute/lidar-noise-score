@@ -1,9 +1,9 @@
 //! Pure-Rust extraction of all 49 aerial LiDAR noise features (exact schema parity with Python).
 
 use std::collections::HashMap;
+use std::num::NonZero;
 
-use kiddo::float::distance::SquaredEuclidean;
-use kiddo::ImmutableKdTree;
+use kiddo::{ImmutableKdTree, SquaredEuclidean};
 use nalgebra::Matrix3;
 use rayon::prelude::*;
 
@@ -622,13 +622,17 @@ fn compute_smrf_hag(
     }
 
     // HAG_NN: inverse-distance / mean elevation of k=6 nearest ground points in 2D
-    let k_g = ground_xy.len().min(6);
-    let g_tree: ImmutableKdTree<f64, 2> = ImmutableKdTree::new_from_slice(&ground_xy);
+    let k_g = NonZero::new(ground_xy.len().min(6)).unwrap();
+    let g_tree: ImmutableKdTree<f64, 2> =
+        ImmutableKdTree::new_from_slice(&ground_xy).expect("failed to build 2D ground k-d tree");
 
     (0..n)
         .into_par_iter()
         .map(|i| {
-            let nbrs = g_tree.nearest_n::<SquaredEuclidean>(&[x[i], y[i]], k_g);
+            let nbrs = g_tree
+                .query(&[x[i], y[i]])
+                .nearest_n::<SquaredEuclidean<f64>>(k_g)
+                .execute();
             let mut w_sum = 0.0f64;
             let mut wz_sum = 0.0f64;
             for nb in &nbrs {
@@ -680,18 +684,26 @@ fn compute_cross_swath_d3d(
         if other_xy.is_empty() {
             continue;
         }
-        let tree_2d: ImmutableKdTree<f64, 2> = ImmutableKdTree::new_from_slice(&other_xy);
-        let tree_3d: ImmutableKdTree<f64, 3> = ImmutableKdTree::new_from_slice(&other_xyz);
+        let tree_2d: ImmutableKdTree<f64, 2> = ImmutableKdTree::new_from_slice(&other_xy)
+            .expect("failed to build 2D cross-swath k-d tree");
+        let tree_3d: ImmutableKdTree<f64, 3> = ImmutableKdTree::new_from_slice(&other_xyz)
+            .expect("failed to build 3D cross-swath k-d tree");
 
         let swath_vals: Vec<(usize, f32)> = indices
             .par_iter()
             .filter_map(|&i| {
-                let d2 = tree_2d.nearest_one::<SquaredEuclidean>(&[x[i], y[i]]).distance;
+                let d2 = tree_2d
+                    .query(&[x[i], y[i]])
+                    .nearest_one::<SquaredEuclidean<f64>>()
+                    .execute()
+                    .distance;
                 if d2 > r2d_sq {
                     return None;
                 }
                 let d3_sq = tree_3d
-                    .nearest_one::<SquaredEuclidean>(&[x[i], y[i], z[i]])
+                    .query(&[x[i], y[i], z[i]])
+                    .nearest_one::<SquaredEuclidean<f64>>()
+                    .execute()
                     .distance;
                 let d3 = if d3_sq < max_d_sq {
                     d3_sq.sqrt()
@@ -847,8 +859,9 @@ pub fn extract_features(cloud: &PointCloud, params: &FeatureParams) -> FeatureTa
 
     // 5. Parallel 3D k-NN distances, radius neighbor counts, and k=10 / k=32 covariance geometry
     let pts: Vec<[f64; 3]> = (0..n).map(|i| [x[i], y[i], z[i]]).collect();
-    let tree: ImmutableKdTree<f64, 3> = ImmutableKdTree::new_from_slice(&pts);
-    let k_eff = n.min(32);
+    let tree: ImmutableKdTree<f64, 3> =
+        ImmutableKdTree::new_from_slice(&pts).expect("failed to build 3D k-d tree");
+    let k_eff = NonZero::new(n.min(32)).unwrap();
 
     // Per-point tuple: [d_k1, d_k5, d_k15, d_k31, d_ratio_31_5, d_mean_15, n_r1, n_r4, cov10(5), cov32(5)] = 18 floats
     let knn_geom: Vec<[f32; 18]> = (0..n)
@@ -857,7 +870,10 @@ pub fn extract_features(cloud: &PointCloud, params: &FeatureParams) -> FeatureTa
             || Vec::with_capacity(32),
             |idx_buf, i| {
                 let q = pts[i];
-                let nbrs = tree.nearest_n::<SquaredEuclidean>(&q, k_eff);
+                let nbrs = tree
+                    .query(&q)
+                    .nearest_n::<SquaredEuclidean<f64>>(k_eff)
+                    .execute();
                 idx_buf.clear();
                 for nb in &nbrs {
                     idx_buf.push(nb.item as usize);
@@ -885,9 +901,21 @@ pub fn extract_features(cloud: &PointCloud, params: &FeatureParams) -> FeatureTa
                     f32::NAN
                 };
 
-                let nr1 = (tree.within_unsorted::<SquaredEuclidean>(&q, 1.0).len() as f32 - 1.0)
+                let nr1 = (tree
+                    .query(&q)
+                    .within::<SquaredEuclidean<f64>>(1.0)
+                    .unsorted()
+                    .execute()
+                    .len() as f32
+                    - 1.0)
                     .max(0.0);
-                let nr4 = (tree.within_unsorted::<SquaredEuclidean>(&q, 16.0).len() as f32 - 1.0)
+                let nr4 = (tree
+                    .query(&q)
+                    .within::<SquaredEuclidean<f64>>(16.0)
+                    .unsorted()
+                    .execute()
+                    .len() as f32
+                    - 1.0)
                     .max(0.0);
 
                 let c10 = cov_descriptors(&pts, &idx_buf[..idx_buf.len().min(10)]);

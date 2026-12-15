@@ -131,7 +131,8 @@ fn test_buffered_tile_scoring_writes_valid_noise_prob_vlr() {
 
     let mut ground_probs = Vec::new();
     let mut noise_probs = Vec::new();
-    for pt_res in reader.points() {
+    let pd = reader.read_all().unwrap();
+    for pt_res in pd.points() {
         let pt = pt_res.unwrap();
         let p = f32::from_le_bytes(
             pt.extra_bytes[np_spec.byte_offset..np_spec.byte_offset + 4]
@@ -154,4 +155,43 @@ fn test_buffered_tile_scoring_writes_valid_noise_prob_vlr() {
     let table = extract_features(&cloud, &FeatureParams::default());
     assert_eq!(table.columns.len(), 49);
     assert_eq!(table.n_points, n_core);
+}
+
+#[test]
+fn test_extract_features_handles_duplicate_and_quantized_coordinates() {
+    use lidar_noise_score::las_io::PointCloud;
+
+    // Quantized coplanar grid + 200 identical points across 2 swaths (triggers kiddo v4 `mid > len` panic).
+    let n = 2_000usize;
+    let mut cloud = PointCloud::with_capacity(n);
+    for i in 0..n {
+        let (x, y, z) = if i < 200 {
+            (500_010.0, 5_500_010.0, 100.0)
+        } else {
+            let j = i - 200;
+            (
+                500_000.0 + ((j % 30) as f64),
+                5_500_000.0 + (((j / 30) % 30) as f64),
+                100.0,
+            )
+        };
+        cloud.x.push(x);
+        cloud.y.push(y);
+        cloud.z.push(z);
+        cloud.intensity.push(500.0);
+        cloud.return_number.push(1.0);
+        cloud.number_of_returns.push(1.0);
+        cloud.scan_angle.push(5.0);
+        cloud.edge_of_flight_line.push(0.0);
+        cloud.scan_channel.push(0.0);
+        cloud.point_source_id.push(if i % 2 == 0 { 1 } else { 2 });
+        cloud.orig_class.push(2);
+    }
+
+    let table = extract_features(&cloud, &FeatureParams::default());
+    assert_eq!(table.columns.len(), 49);
+    assert_eq!(table.n_points, n);
+    // Identical points should have d_k1 == 0.0 and finite rough_hag
+    assert_eq!(table.columns[30][0], 0.0);
+    assert!(table.rough_hag()[0].is_finite());
 }
