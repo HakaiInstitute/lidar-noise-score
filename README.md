@@ -86,15 +86,17 @@ pixi run train \
   --mode ground-band \
   --hag-max 1.5 \
   --n-splits 5 \
+  --n-jobs 8 \
+  --max-pos-per-survey 10000 \
   --out-dir models/stage1_ground_band
 ```
 
-Pass `--include-withheld` if your QC workflow used the LAS `Withheld` bit rather than (or in addition to) ASPRS Class 7.
+By default, training uses **`StratifiedGroupKFold`** by `survey_id`, inverse-survey-frequency positive weighting (`--balance-surveys`), and `--max-pos-per-survey 10000` so a single high-noise survey cannot skew fold base rates. Pass `--include-withheld` if your QC workflow used the LAS `Withheld` bit rather than (or in addition to) ASPRS Class 7.
 
 **Outputs written to `models/stage1_ground_band/`:**
 - `model.joblib` — 5-fold LightGBM ensemble + feature schema + recommended F1 threshold.
-- `metrics.json` — Out-of-fold PR-AUC, ROC-AUC, precision/recall, and best F1 threshold (evaluated with `GroupKFold` by `survey_id`, so points from the same flight never leak between train and validation).
-- `feature_importances.csv` — Mean split gain per feature. Check this first to confirm physical signals (`deviation`, `reflectance`, `dz_p05_*`, `log_cluster_size`, `d_ratio_31_5`, `cross_swath_d3d`, `I_local_z_*`) are driving predictions rather than a single artifact.
+- `metrics.json` & `fold_metrics.csv` — Per-fold and pooled out-of-fold PR-AUC, ROC-AUC, precision/recall, and best F1 threshold.
+- `feature_importances.csv` — Mean split gain per feature. Check this first to confirm physical signals (`log_cluster_size`, `rough_hag`, `d_k31`, `cross_swath_d3d`, `amplitude`, `reflectance`, `deviation`, `I_local_z_*`) are driving predictions rather than a single artifact.
 
 ### Step 4 — Active-learning QA pass (build a clean full-column dataset)
 
@@ -178,7 +180,7 @@ pixi run predict \
 
 For teammates who don't have Python, Pixi, PDAL, or Docker installed (especially on Windows), the pure-Rust [`rust/`](rust/README.md) crate compiles to a single dependency-free binary **`lns`** (`lns.exe` on Windows) that reads/writes LAS/LAZ tiles directly, buffers touching neighbor tiles automatically (`rstar`), computes all 49 features, and evaluates the exported LightGBM JSON ensemble with `rayon`.
 
-> **Privacy note:** `rust/Cargo.toml` sets `publish = false`—nothing is published to crates.io. Release binaries and exported `model.json` files are distributed via **private GitHub Releases** (keeping `models/` out of git history) or an internal shared drive.
+> **Privacy note:** `rust/Cargo.toml` sets `publish = false`—nothing is published to crates.io. Release binaries and exported `model.json.gz` files are distributed via **private GitHub Releases** (keeping `models/` out of git history) or an internal shared drive.
 
 ### 1. Export your trained model to compact gzipped JSON
 
@@ -241,10 +243,10 @@ lns.exe info model.json.gz
 ├── pyproject.toml                  # Pixi workspace (libpdal-core, python-pdal, lightgbm, laspy)
 ├── pixi.lock                       # Locked dependencies for linux-64 and osx-arm64
 ├── src/lidar_noise/
-│   ├── stac.py                     # STAC discovery & interior polygon patch sampling
+│   ├── stac.py                     # STAC discovery, coarse COPC noise probing & hotspot patch sampling
 │   ├── features.py                 # PDAL pre-pass & 49-feature extractor
 │   ├── dataset.py                  # Buffered COPC/LAZ -> Parquet shard builder
-│   ├── model.py                    # LightGBM GroupKFold training & threshold calibration
+│   ├── model.py                    # LightGBM StratifiedGroupKFold training & threshold calibration
 │   └── inference.py                # Local/remote scoring & NoiseProb ExtraBytes LAZ export
 ├── scripts/
 │   ├── 01_list_stac_copcs.py       # List 2024+ COPCs in Hakai STAC
@@ -252,13 +254,14 @@ lns.exe info model.json.gz
 │   ├── 03_train.py                 # Train Stage 1 (ground-band) or Stage 2 (full) model
 │   ├── 04_predict.py               # Score local LAZ/COPC or remote STAC bbox
 │   ├── 05_active_learning_qa.py    # Export high-prob unflagged noise clips for QA review
-│   └── 06_export_model.py          # Export model.joblib -> portable LightGBM JSON for `lns`
-├── rust/                           # Standalone pure-Rust `lns` CLI (Windows/macOS/Linux)
+│   └── 06_export_model.py          # Export model.joblib -> compact format v2 .json.gz for `lns`
+├── rust/                           # Standalone pure-Rust `lns` CLI (Windows/Linux/macOS)
 │   ├── README.md                   # End-user CLI guide
 │   ├── Cargo.toml
-│   └── src/                        # LightGBM JSON evaluator, LAS/LAZ ExtraBytes VLR, 49 features, rstar tiling
+│   └── src/                        # LightGBM JSON/gz evaluator, LAS/LAZ ExtraBytes VLR, 49 features, rstar tiling
 ├── .github/workflows/
-│   └── release-cli.yml             # Builds Windows/Linux/macOS `lns` binaries on `v*` tags
+│   ├── release-cli.yml             # Builds Windows/Linux `lns` binaries on `v*` tags
+│   └── zizmor.yml                  # Pedantic GitHub Actions security audit
 └── tests/
     └── test_features.py            # Synthetic feature, PDAL, LightGBM, and laspy tests
 ```

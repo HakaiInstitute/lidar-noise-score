@@ -39,7 +39,7 @@ Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and
 | Flag | Default | Description |
 |---|---|---|
 | `<INPUTS>...` | *(required)* | One or more `.las`/`.laz` files or directories containing tiles |
-| `-m, --model <PATH>` | *(required)* | Path to portable LightGBM JSON exported by `scripts/06_export_model.py` |
+| `-m, --model <PATH>` | *(required)* | Path to exported LightGBM model (`.json.gz` or plain `.json`, v1/v2 auto-detected) |
 | `-o, --out-dir <DIR>` | *(required)* | Output directory for scored LAS/LAZ files |
 | `--buffer <METERS>` | `20.0` | Distance pulled from touching neighbor tiles to prevent tile-edge artifacts (`0` to disable) |
 | `--cluster-tolerance <METERS>` | `2.0` | Euclidean clustering tolerance for `log_cluster_size` (must match training) |
@@ -49,9 +49,14 @@ Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and
 | `--threads <N>` | all CPUs | Cap Rayon worker threads |
 | `-q, --quiet` | `false` | Suppress progress bar and summary messages |
 
+### Global Flags
+
+- `-V, --version`: Print the installed `lns` version (stamped with the git release tag on CI builds).
+- `--threads <N>`: Cap Rayon worker threads across all subcommands.
+
 ### `lns info <MODEL>`
 
-Prints fold count, total trees, expected feature count (`49`), and recommended threshold from `model.json`.
+Prints fold count, total trees, expected feature count (`49`), and recommended threshold from `model.json.gz` (or plain `model.json`).
 
 ### `lns extract <INPUT> -o <OUTPUT.csv>`
 

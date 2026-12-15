@@ -38,7 +38,7 @@ enum Commands {
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
 
-        /// Path to portable LightGBM model JSON exported by `scripts/06_export_model.py`.
+        /// Path to exported LightGBM model (.json.gz or .json) from `scripts/06_export_model.py`.
         #[arg(short, long)]
         model: PathBuf,
 
@@ -71,9 +71,9 @@ enum Commands {
         quiet: bool,
     },
 
-    /// Inspect an exported model JSON bundle (folds, trees, features, recommended threshold).
+    /// Inspect an exported model bundle (.json.gz or .json).
     Info {
-        /// Path to portable LightGBM model JSON.
+        /// Path to exported LightGBM model (.json.gz or .json).
         model: PathBuf,
     },
 
