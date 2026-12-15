@@ -9,6 +9,7 @@ __pycache__/
 .pixi/
 dist/
 build/
+rust/target/
 
 # Data, models, and outputs
 data/

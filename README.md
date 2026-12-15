@@ -174,6 +174,49 @@ pixi run predict \
 
 ---
 
+## Standalone Rust CLI (`lns`) for Team Distribution (Windows / macOS / Linux)
+
+For teammates who don't have Python, Pixi, PDAL, or Docker installed (especially on Windows), the pure-Rust [`rust/`](rust/) crate compiles to a single dependency-free binary **`lns`** (`lns.exe` on Windows) that reads/writes LAS/LAZ tiles directly, buffers touching neighbor tiles automatically (`rstar`), computes all 49 features, and evaluates the exported LightGBM JSON ensemble with `rayon`.
+
+### 1. Export your trained model to portable JSON
+
+```bash
+pixi run export-model \
+  --model models/stage1_targeted/model.joblib \
+  --output models/stage1_targeted/model.json
+```
+
+### 2. Build `lns` (or download from GitHub Actions)
+
+Pushing a version tag (e.g. `git tag v0.1.0 && git push --tags`) or running the **Build CLI Binaries** GitHub Action in `.github/workflows/release-cli.yml` automatically builds standalone binaries for **Windows (`lns-windows-x86_64.exe`)**, **Linux**, and **macOS**.
+
+To build locally:
+
+```bash
+cd rust && cargo build --release
+# Binary is at rust/target/release/lns (or lns.exe on Windows)
+```
+
+### 3. Team Usage
+
+Give your team `lns.exe` + `model.json`:
+
+```powershell
+# Score a whole folder of tiles (adds float32 NoiseProb ExtraBytes VLR, preserves CRS/Riegl VLRs)
+lns.exe score C:\data\tiles --model C:\models\model.json --out-dir C:\data\scored --buffer 20
+
+# Resumable batch run (skip already-scored tiles) and cap threads if desired
+lns.exe score C:\data\tiles -m model.json -o C:\data\scored --skip-existing --threads 8
+
+# Optional: also classify Class 7 (low) / Class 18 (high) above a threshold
+lns.exe score C:\data\tiles -m model.json -o C:\data\scored --classify-threshold 0.5
+
+# Inspect a model bundle
+lns.exe info model.json
+```
+
+---
+
 ## Feature Set Summary (49 Features)
 
 | Group | Features | Notes |

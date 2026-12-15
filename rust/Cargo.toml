@@ -1,0 +1,31 @@
+[package]
+name = "lidar-noise-score"
+version = "0.1.0"
+edition = "2021"
+description = "Self-contained CLI (`lns`) to score aerial LiDAR LAS/LAZ tiles and write a NoiseProb ExtraBytes VLR."
+license = "MIT"
+
+[[bin]]
+name = "lns"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+indicatif = "0.17"
+kiddo = "4"
+las = { version = "0.9", features = ["laz-parallel"] }
+nalgebra = "0.33"
+rayon = "1"
+rstar = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

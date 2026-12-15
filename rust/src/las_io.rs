@@ -1,0 +1,441 @@
+//! Pure-Rust LAS/LAZ reading & writing with full ASPRS LAS 1.4 ExtraBytes VLR support.
+
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use las::{Builder, Header, Point, Reader, Vlr, Writer};
+
+const EXTRA_BYTES_USER_ID: &str = "LASF_Spec";
+const EXTRA_BYTES_RECORD_ID: u16 = 4;
+const EXTRA_BYTES_RECORD_LEN: usize = 192;
+
+/// Parsed description of a single LAS ExtraBytes field.
+#[derive(Debug, Clone)]
+pub struct ExtraDimSpec {
+    pub name: String,
+    pub data_type: u8,
+    pub byte_offset: usize,
+    pub byte_size: usize,
+    pub scale: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+/// Header-only XY bounding box for fast spatial tile indexing.
+#[derive(Debug, Clone, Copy)]
+pub struct TileBounds {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub num_points: u64,
+}
+
+/// Struct-of-arrays point cloud representation used by the feature extractor.
+#[derive(Debug, Clone)]
+pub struct PointCloud {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub z: Vec<f64>,
+    pub intensity: Vec<f32>,
+    pub return_number: Vec<f32>,
+    pub number_of_returns: Vec<f32>,
+    pub scan_angle: Vec<f32>,
+    pub edge_of_flight_line: Vec<f32>,
+    pub scan_channel: Vec<f32>,
+    pub point_source_id: Vec<i32>,
+    pub orig_class: Vec<u8>,
+    pub reflectance: Option<Vec<f32>>,
+    pub amplitude: Option<Vec<f32>>,
+    pub deviation: Option<Vec<f32>>,
+    pub pulse_width: Option<Vec<f32>>,
+}
+
+impl PointCloud {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            x: Vec::with_capacity(cap),
+            y: Vec::with_capacity(cap),
+            z: Vec::with_capacity(cap),
+            intensity: Vec::with_capacity(cap),
+            return_number: Vec::with_capacity(cap),
+            number_of_returns: Vec::with_capacity(cap),
+            scan_angle: Vec::with_capacity(cap),
+            edge_of_flight_line: Vec::with_capacity(cap),
+            scan_channel: Vec::with_capacity(cap),
+            point_source_id: Vec::with_capacity(cap),
+            orig_class: Vec::with_capacity(cap),
+            reflectance: None,
+            amplitude: None,
+            deviation: None,
+            pulse_width: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.x.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.x.is_empty()
+    }
+}
+
+fn data_type_size(dt: u8) -> usize {
+    match dt {
+        1 | 2 => 1,      // u8, i8
+        3 | 4 => 2,      // u16, i16
+        5 | 6 | 9 => 4,  // u32, i32, f32
+        7 | 8 | 10 => 8, // u64, i64, f64
+        11 | 12 => 2,    // 2 x u8/i8
+        13 | 14 => 4,    // 2 x u16/i16
+        15 | 16 | 19 => 8,
+        17 | 18 | 20 => 16,
+        21 | 22 => 3,
+        23 | 24 => 6,
+        25 | 26 | 29 => 12,
+        27 | 28 | 30 => 24,
+        _ => 0,
+    }
+}
+
+/// Parse LAS 1.4 ExtraBytes VLR records (`LASF_Spec`, record ID 4).
+pub fn parse_extra_dims(header: &Header) -> Vec<ExtraDimSpec> {
+    let mut specs = Vec::new();
+    let mut offset = 0usize;
+
+    for vlr in header.all_vlrs() {
+        if vlr.user_id.eq_ignore_ascii_case(EXTRA_BYTES_USER_ID)
+            && vlr.record_id == EXTRA_BYTES_RECORD_ID
+        {
+            for chunk in vlr.data.chunks_exact(EXTRA_BYTES_RECORD_LEN) {
+                let data_type = chunk[2];
+                let options = chunk[3];
+                let raw_name = &chunk[4..36];
+                let end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+                let name = String::from_utf8_lossy(&raw_name[..end]).trim().to_string();
+                let byte_size = data_type_size(data_type);
+
+                let scale = if (options & 0x08) != 0 {
+                    Some(f64::from_le_bytes(chunk[112..120].try_into().unwrap()))
+                } else {
+                    None
+                };
+                let off_val = if (options & 0x10) != 0 {
+                    Some(f64::from_le_bytes(chunk[136..144].try_into().unwrap()))
+                } else {
+                    None
+                };
+
+                specs.push(ExtraDimSpec {
+                    name,
+                    data_type,
+                    byte_offset: offset,
+                    byte_size,
+                    scale,
+                    offset: off_val,
+                });
+                offset += byte_size;
+            }
+        }
+    }
+    specs
+}
+
+/// Build a standard 192-byte ASPRS LAS 1.4 ExtraBytes record for a `float32` scalar field.
+pub fn make_f32_extra_bytes_record(name: &str, description: &str) -> [u8; EXTRA_BYTES_RECORD_LEN] {
+    let mut rec = [0u8; EXTRA_BYTES_RECORD_LEN];
+    rec[2] = 9; // data_type = 9 (float / f32)
+    rec[3] = 0; // options = 0 (unscaled f32)
+
+    let name_bytes = name.as_bytes();
+    let nlen = name_bytes.len().min(31);
+    rec[4..4 + nlen].copy_from_slice(&name_bytes[..nlen]);
+
+    let desc_bytes = description.as_bytes();
+    let dlen = desc_bytes.len().min(31);
+    rec[160..160 + dlen].copy_from_slice(&desc_bytes[..dlen]);
+
+    rec
+}
+
+#[inline]
+fn decode_extra_f32(extra: &[u8], spec: &ExtraDimSpec) -> f32 {
+    if spec.byte_offset + spec.byte_size > extra.len() || spec.byte_size == 0 {
+        return f32::NAN;
+    }
+    let slice = &extra[spec.byte_offset..spec.byte_offset + spec.byte_size];
+    let raw: f64 = match spec.data_type {
+        1 => slice[0] as f64,
+        2 => (slice[0] as i8) as f64,
+        3 => u16::from_le_bytes(slice.try_into().unwrap()) as f64,
+        4 => i16::from_le_bytes(slice.try_into().unwrap()) as f64,
+        5 => u32::from_le_bytes(slice.try_into().unwrap()) as f64,
+        6 => i32::from_le_bytes(slice.try_into().unwrap()) as f64,
+        7 => u64::from_le_bytes(slice.try_into().unwrap()) as f64,
+        8 => i64::from_le_bytes(slice.try_into().unwrap()) as f64,
+        9 => f32::from_le_bytes(slice.try_into().unwrap()) as f64,
+        10 => f64::from_le_bytes(slice.try_into().unwrap()),
+        _ => return f32::NAN,
+    };
+    let scaled = match (spec.scale, spec.offset) {
+        (Some(s), Some(o)) => raw * s + o,
+        (Some(s), None) => raw * s,
+        (None, Some(o)) => raw + o,
+        (None, None) => raw,
+    };
+    scaled as f32
+}
+
+fn find_extra<'a>(specs: &'a [ExtraDimSpec], candidates: &[&str]) -> Option<&'a ExtraDimSpec> {
+    for cand in candidates {
+        if let Some(s) = specs.iter().find(|s| s.name.eq_ignore_ascii_case(cand)) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Read only the LAS/LAZ header to extract XY bounds (milliseconds per file).
+pub fn read_tile_bounds(path: &Path) -> Result<TileBounds> {
+    let reader = Reader::from_path(path)
+        .with_context(|| format!("Failed to open LAS header {}", path.display()))?;
+    let h = reader.header();
+    let b = h.bounds();
+    Ok(TileBounds {
+        min_x: b.min.x,
+        min_y: b.min.y,
+        max_x: b.max.x,
+        max_y: b.max.y,
+        num_points: h.number_of_points(),
+    })
+}
+
+fn push_point(
+    cloud: &mut PointCloud,
+    pt: &Point,
+    refl_spec: Option<&ExtraDimSpec>,
+    amp_spec: Option<&ExtraDimSpec>,
+    dev_spec: Option<&ExtraDimSpec>,
+    pw_spec: Option<&ExtraDimSpec>,
+    has_scan_channel: bool,
+) {
+    cloud.x.push(pt.x);
+    cloud.y.push(pt.y);
+    cloud.z.push(pt.z);
+    cloud.intensity.push(pt.intensity as f32);
+    cloud.return_number.push(pt.return_number as f32);
+    cloud.number_of_returns.push((pt.number_of_returns.max(1)) as f32);
+    cloud.scan_angle.push(pt.scan_angle.abs());
+    cloud.edge_of_flight_line.push(if pt.is_edge_of_flight_line { 1.0 } else { 0.0 });
+    cloud.scan_channel.push(if has_scan_channel {
+        pt.scanner_channel as f32
+    } else {
+        f32::NAN
+    });
+    cloud.point_source_id.push(pt.point_source_id as i32);
+    cloud.orig_class.push(u8::from(pt.classification));
+
+    if let Some(v) = cloud.reflectance.as_mut() {
+        v.push(refl_spec.map_or(f32::NAN, |s| decode_extra_f32(&pt.extra_bytes, s)));
+    }
+    if let Some(v) = cloud.amplitude.as_mut() {
+        v.push(amp_spec.map_or(f32::NAN, |s| decode_extra_f32(&pt.extra_bytes, s)));
+    }
+    if let Some(v) = cloud.deviation.as_mut() {
+        v.push(dev_spec.map_or(f32::NAN, |s| decode_extra_f32(&pt.extra_bytes, s)));
+    }
+    if let Some(v) = cloud.pulse_width.as_mut() {
+        v.push(pw_spec.map_or(f32::NAN, |s| decode_extra_f32(&pt.extra_bytes, s)));
+    }
+}
+
+/// Read a core tile plus optional XY-cropped points from neighboring tiles into one `PointCloud`.
+///
+/// The first `core_count` points in the returned `PointCloud` correspond 1:1 (in exact order)
+/// to the points in `core_path`, followed by any neighbor buffer points.
+pub fn read_buffered_tile(
+    core_path: &Path,
+    neighbors: &[&Path],
+    buffer_m: f64,
+) -> Result<(PointCloud, usize)> {
+    let mut reader = Reader::from_path(core_path)
+        .with_context(|| format!("Failed to open {}", core_path.display()))?;
+    let header = reader.header().clone();
+    let specs = parse_extra_dims(&header);
+
+    let refl_spec = find_extra(&specs, &["Reflectance"]);
+    let amp_spec = find_extra(&specs, &["Amplitude"]);
+    let dev_spec = find_extra(&specs, &["Deviation"]);
+    let pw_spec = find_extra(&specs, &["Pulse width", "PulseWidth", "Pulse_Width"]);
+    let has_scan_channel = header.point_format().is_extended;
+
+    let n_core = header.number_of_points() as usize;
+    let mut cloud = PointCloud::with_capacity(n_core);
+    if refl_spec.is_some() {
+        cloud.reflectance = Some(Vec::with_capacity(n_core));
+    }
+    if amp_spec.is_some() {
+        cloud.amplitude = Some(Vec::with_capacity(n_core));
+    }
+    if dev_spec.is_some() {
+        cloud.deviation = Some(Vec::with_capacity(n_core));
+    }
+    if pw_spec.is_some() {
+        cloud.pulse_width = Some(Vec::with_capacity(n_core));
+    }
+
+    for pt_res in reader.points() {
+        let pt = pt_res.with_context(|| format!("Read error in {}", core_path.display()))?;
+        push_point(
+            &mut cloud,
+            &pt,
+            refl_spec,
+            amp_spec,
+            dev_spec,
+            pw_spec,
+            has_scan_channel,
+        );
+    }
+    let core_count = cloud.len();
+
+    if buffer_m > 0.0 && !neighbors.is_empty() {
+        let b = header.bounds();
+        let bx_min = b.min.x - buffer_m;
+        let bx_max = b.max.x + buffer_m;
+        let by_min = b.min.y - buffer_m;
+        let by_max = b.max.y + buffer_m;
+
+        for nb_path in neighbors {
+            let mut nb_reader = Reader::from_path(nb_path)
+                .with_context(|| format!("Failed to open neighbor {}", nb_path.display()))?;
+            let nb_header = nb_reader.header().clone();
+            let nb_specs = parse_extra_dims(&nb_header);
+            let nb_refl = find_extra(&nb_specs, &["Reflectance"]);
+            let nb_amp = find_extra(&nb_specs, &["Amplitude"]);
+            let nb_dev = find_extra(&nb_specs, &["Deviation"]);
+            let nb_pw = find_extra(&nb_specs, &["Pulse width", "PulseWidth", "Pulse_Width"]);
+            let nb_sc = nb_header.point_format().is_extended;
+
+            for pt_res in nb_reader.points() {
+                let pt = pt_res
+                    .with_context(|| format!("Read error in neighbor {}", nb_path.display()))?;
+                if pt.x >= bx_min && pt.x <= bx_max && pt.y >= by_min && pt.y <= by_max {
+                    push_point(&mut cloud, &pt, nb_refl, nb_amp, nb_dev, nb_pw, nb_sc);
+                }
+            }
+        }
+    }
+
+    Ok((cloud, core_count))
+}
+
+/// Write `NoiseProb` (and optionally updated ASPRS Class 7/18) into a copy of `in_path`,
+/// preserving the original header, CRS/WKT VLRs, offsets/scales, point format, and extra bytes.
+pub fn write_noise_prob_las(
+    in_path: &Path,
+    out_path: &Path,
+    probs: &[f32],
+    rough_hag: Option<&[f32]>,
+    classify_threshold: Option<f32>,
+) -> Result<()> {
+    let mut reader = Reader::from_path(in_path)
+        .with_context(|| format!("Failed to reopen {} for writing", in_path.display()))?;
+    let in_header = reader.header().clone();
+    if in_header.number_of_points() as usize != probs.len() {
+        bail!(
+            "Point count mismatch writing {}: header={}, probs={}",
+            in_path.display(),
+            in_header.number_of_points(),
+            probs.len()
+        );
+    }
+
+    let existing_specs = parse_extra_dims(&in_header);
+    let existing_np = find_extra(&existing_specs, &["NoiseProb"]).cloned();
+
+    let mut builder = Builder::from(in_header.clone());
+    // Clear COPC and stale laszip VLRs (las::Writer regenerates a fresh laszip VLR matching the
+    // updated extra_bytes length automatically when writing .laz)
+    let drop_vlr = |v: &Vlr| {
+        v.user_id.eq_ignore_ascii_case("copc") || v.user_id.eq_ignore_ascii_case("laszip encoded")
+    };
+    builder.vlrs.retain(|v| !drop_vlr(v));
+    builder.evlrs.retain(|v| !drop_vlr(v));
+
+    // Determine compression from output file extension
+    let out_is_laz = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("laz"));
+    builder.point_format.is_compressed = out_is_laz;
+
+    let append_offset = if let Some(ref np) = existing_np {
+        if np.byte_size != 4 || np.data_type != 9 {
+            bail!(
+                "Existing NoiseProb dimension in {} is not float32 (type={})",
+                in_path.display(),
+                np.data_type
+            );
+        }
+        None
+    } else {
+        let orig_eb = builder.point_format.extra_bytes as usize;
+        builder.point_format.extra_bytes = (orig_eb + 4) as u16;
+        let rec = make_f32_extra_bytes_record("NoiseProb", "ML noise probability [0,1]");
+
+        if let Some(vlr) = builder.vlrs.iter_mut().find(|v| {
+            v.user_id.eq_ignore_ascii_case(EXTRA_BYTES_USER_ID)
+                && v.record_id == EXTRA_BYTES_RECORD_ID
+        }) {
+            vlr.data.extend_from_slice(&rec);
+        } else {
+            builder.vlrs.push(Vlr {
+                user_id: EXTRA_BYTES_USER_ID.to_string(),
+                record_id: EXTRA_BYTES_RECORD_ID,
+                description: "Extra Bytes".to_string(),
+                data: rec.to_vec(),
+            });
+        }
+        Some(orig_eb)
+    };
+
+    let out_header = builder
+        .into_header()
+        .context("Failed to construct output LAS header with NoiseProb VLR")?;
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut writer = Writer::from_path(out_path, out_header)
+        .with_context(|| format!("Failed to create output LAS/LAZ {}", out_path.display()))?;
+
+    for (i, pt_res) in reader.points().enumerate() {
+        let mut pt = pt_res?;
+        let p = probs[i];
+        let bytes = p.to_le_bytes();
+
+        if let Some(ref np) = existing_np {
+            if pt.extra_bytes.len() >= np.byte_offset + 4 {
+                pt.extra_bytes[np.byte_offset..np.byte_offset + 4].copy_from_slice(&bytes);
+            }
+        } else if let Some(off) = append_offset {
+            if pt.extra_bytes.len() < off {
+                pt.extra_bytes.resize(off, 0);
+            }
+            pt.extra_bytes.truncate(off);
+            pt.extra_bytes.extend_from_slice(&bytes);
+        }
+
+        if let Some(thr) = classify_threshold {
+            if p >= thr {
+                let hag = rough_hag.map_or(0.0, |h| h[i]);
+                let code = if hag <= 0.0 { 7u8 } else { 18u8 };
+                pt.classification = las::point::Classification::new(code)?;
+            }
+        }
+
+        writer.write_point(pt)?;
+    }
+    writer.close()?;
+    Ok(())
+}
