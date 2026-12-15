@@ -188,7 +188,7 @@ pixi run export-model \
   --output models/stage1_targeted/model.json
 ```
 
-### 2. Cut a GitHub Release (builds Windows `.exe`, Linux, and macOS binaries)
+### 2. Cut a GitHub Release (builds Windows `.exe` and Linux binaries)
 
 ```bash
 git tag v0.1.0

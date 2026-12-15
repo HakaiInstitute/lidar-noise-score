@@ -8,7 +8,7 @@ No Python, Conda/Pixi, PDAL, or Docker installation is required to run `lns`.
 
 ## Quick Start (Windows / macOS / Linux)
 
-Download the release binary (`lns-windows-x86_64.exe`, `lns-macos-arm64`, or `lns-linux-x86_64`) and matching `model.json` from the repository's **GitHub Releases** page (or your team's shared drive).
+Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and matching `model.json` from the repository's **GitHub Releases** page (or your team's shared drive).
 
 ### Score a folder of LAZ tiles (Windows PowerShell)
 
@@ -86,4 +86,4 @@ cargo build --release
 # Output binary: target/release/lns (or target/release/lns.exe on Windows)
 ```
 
-Pre-built binaries for Windows (`x86_64`), Linux (`x86_64`), and macOS (`arm64`) are built automatically by [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml) when a `v*` tag is pushed or triggered manually via **Actions → Build CLI Binaries**.
+Pre-built binaries for Windows (`x86_64`) and Linux (`x86_64`) are built automatically by [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml) when a `v*` tag is pushed or triggered manually via **Actions → Build CLI Binaries**.
