@@ -6,9 +6,9 @@ No Python, Conda/Pixi, PDAL, or Docker installation is required to run `lns`.
 
 ---
 
-## Quick Start (Windows / macOS / Linux)
+## Quick Start
 
-Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and matching `model.json.gz` (or plain `model.json`) from the repository's **GitHub Releases** page (or your team's shared drive).
+Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and matching `model.json.gz` (or plain `model.json`) from the repository's **GitHub Releases** page.
 
 ### Score a folder of LAZ tiles (Windows PowerShell)
 
@@ -83,7 +83,7 @@ Scoring contiguous tiles in isolation causes points near tile borders to have ar
 
 ## Building & Testing From Source
 
-Requires a standard Rust toolchain (`rustup`). All crates are pure Rust (`publish = false` — this crate is private and is **not** published to crates.io).
+Requires a standard Rust toolchain (`rustup`). All dependencies are pure Rust. The crate is not published to crates.io (`publish = false`).
 
 ```bash
 cd rust
