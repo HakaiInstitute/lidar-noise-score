@@ -46,10 +46,12 @@ jobs:
           rustup default stable
 
       - name: Run tests
+        shell: bash
         working-directory: rust
         run: cargo test --release
 
       - name: Build release binary
+        shell: bash
         working-directory: rust
         env:
           TARGET: ${{ matrix.target }}
