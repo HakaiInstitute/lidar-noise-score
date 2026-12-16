@@ -387,3 +387,176 @@ fn test_compact_model_nan_and_batch_parity() {
         }
     }
 }
+
+#[test]
+fn test_cli_default_threshold_override_and_score_only() {
+    use std::process::Command;
+
+    let tmp = tempdir().unwrap();
+    let tile = tmp.path().join("tile.laz");
+    let model_path = tmp.path().join("model.json");
+
+    // 400 ground points (class 2, z=100), 5 moderate-low noise (class 1, z=95),
+    // and 5 very-low noise (class 1, z=85).
+    {
+        let mut builder = Builder::from((1, 4));
+        builder.point_format = las::point::Format::new(6).unwrap();
+        builder.point_format.is_compressed = true;
+        builder.transforms.x.offset = 500_000.0;
+        builder.transforms.y.offset = 5_500_000.0;
+        let header = builder.into_header().unwrap();
+        let mut writer = Writer::from_path(&tile, header).unwrap();
+        for r in 0..20 {
+            for c in 0..20 {
+                writer
+                    .write_point(Point {
+                        x: 500_000.0 + (c as f64) * 2.0,
+                        y: 5_500_000.0 + (r as f64) * 2.0,
+                        z: 100.0,
+                        intensity: 1000,
+                        return_number: 1,
+                        number_of_returns: 1,
+                        point_source_id: 1,
+                        gps_time: Some(0.0),
+                        classification: las::point::Classification::new(2).unwrap(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+        }
+        for k in 0..5 {
+            writer
+                .write_point(Point {
+                    x: 500_010.0 + (k as f64) * 4.0,
+                    y: 5_500_010.0,
+                    z: 95.0,
+                    intensity: 100,
+                    return_number: 1,
+                    number_of_returns: 1,
+                    point_source_id: 1,
+                    gps_time: Some(0.0),
+                    classification: las::point::Classification::new(1).unwrap(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        for k in 0..5 {
+            writer
+                .write_point(Point {
+                    x: 500_010.0 + (k as f64) * 4.0,
+                    y: 5_500_025.0,
+                    z: 85.0,
+                    intensity: 100,
+                    return_number: 1,
+                    number_of_returns: 1,
+                    point_source_id: 1,
+                    gps_time: Some(0.0),
+                    classification: las::point::Classification::new(1).unwrap(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        writer.close().unwrap();
+    }
+
+    // Two-tier tree on rough_hag (feature 9) with recommended_threshold = 0.5:
+    //   rough_hag <= -10 -> leaf 4.0 (prob ~ 0.982)
+    //   -10 < rough_hag <= -2 -> leaf 0.8 (prob ~ 0.690)
+    //   rough_hag > -2 -> leaf -4.0 (prob ~ 0.018)
+    let cols_json = serde_json::to_string(&FEATURE_COLUMNS.to_vec()).unwrap();
+    let model_json = format!(
+        r#"{{
+          "format_version": 1,
+          "feature_columns": {cols_json},
+          "recommended_threshold": 0.5,
+          "models": [
+            {{
+              "tree_info": [
+                {{
+                  "tree_structure": {{
+                    "split_feature": 9,
+                    "threshold": -2.0,
+                    "default_left": false,
+                    "missing_type": "None",
+                    "left_child": {{
+                      "split_feature": 9,
+                      "threshold": -10.0,
+                      "default_left": false,
+                      "missing_type": "None",
+                      "left_child": {{ "leaf_value": 4.0 }},
+                      "right_child": {{ "leaf_value": 0.8 }}
+                    }},
+                    "right_child": {{ "leaf_value": -4.0 }}
+                  }}
+                }}
+              ]
+            }}
+          ]
+        }}"#
+    );
+    std::fs::write(&model_path, model_json).unwrap();
+
+    let count_classes = |path: &Path| -> (usize, usize, usize) {
+        let mut reader = Reader::from_path(path).unwrap();
+        let specs = parse_extra_dims(reader.header());
+        let np_spec = specs
+            .iter()
+            .find(|s| s.name == "NoiseProb")
+            .expect("NoiseProb VLR present");
+        let pd = reader.read_all().unwrap();
+        let (mut c1, mut c2, mut c7) = (0, 0, 0);
+        for pt_res in pd.points() {
+            let pt = pt_res.unwrap();
+            let p = f32::from_le_bytes(
+                pt.extra_bytes[np_spec.byte_offset..np_spec.byte_offset + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert!((0.0..=1.0).contains(&p));
+            match u8::from(pt.classification) {
+                1 => c1 += 1,
+                2 => c2 += 1,
+                7 => c7 += 1,
+                other => panic!("unexpected classification {other}"),
+            }
+        }
+        (c1, c2, c7)
+    };
+
+    let bin = env!("CARGO_BIN_EXE_lns");
+
+    // 1. Default mode: classifies using model's recommended_threshold (0.5) -> all 10 noise become class 7
+    let out_default = tmp.path().join("out_default");
+    let status = Command::new(bin)
+        .args(["score", tile.to_str().unwrap(), "-m", model_path.to_str().unwrap(), "-o", out_default.to_str().unwrap(), "--buffer", "0", "--quiet"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(count_classes(&out_default.join("tile.laz")), (0, 400, 10));
+
+    // 2. Override threshold: --classify-threshold 0.9 -> only the 5 very-low noise points become class 7
+    let out_override = tmp.path().join("out_override");
+    let status = Command::new(bin)
+        .args(["score", tile.to_str().unwrap(), "-m", model_path.to_str().unwrap(), "-o", out_override.to_str().unwrap(), "--buffer", "0", "--classify-threshold", "0.9", "--quiet"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(count_classes(&out_override.join("tile.laz")), (5, 400, 5));
+
+    // 3. Score-only mode: --score-only -> writes NoiseProb without modifying Classification
+    let out_score_only = tmp.path().join("out_score_only");
+    let status = Command::new(bin)
+        .args(["score", tile.to_str().unwrap(), "-m", model_path.to_str().unwrap(), "-o", out_score_only.to_str().unwrap(), "--buffer", "0", "--score-only", "--quiet"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(count_classes(&out_score_only.join("tile.laz")), (10, 400, 0));
+
+    // 4. Conflicting flags: --score-only with --classify-threshold must fail
+    let out_conflict = tmp.path().join("out_conflict");
+    let output = Command::new(bin)
+        .args(["score", tile.to_str().unwrap(), "-m", model_path.to_str().unwrap(), "-o", out_conflict.to_str().unwrap(), "--score-only", "--classify-threshold", "0.9"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}

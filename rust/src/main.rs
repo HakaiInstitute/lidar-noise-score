@@ -21,7 +21,7 @@ const VERSION: &str = match option_env!("LNS_VERSION") {
 #[command(
     name = "lns",
     version = VERSION,
-    about = "Score aerial LiDAR LAS/LAZ tiles with a LightGBM model and write a NoiseProb ExtraBytes VLR."
+    about = "Score and classify aerial LiDAR LAS/LAZ tiles with a LightGBM model, writing a NoiseProb ExtraBytes VLR."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -30,7 +30,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Score one or more LAS/LAZ files or directories, adding a float32 `NoiseProb` ExtraBytes VLR.
+    /// Score one or more LAS/LAZ files or directories, adding a float32 `NoiseProb` ExtraBytes VLR
+    /// and classifying noise as Class 7 (low) / 18 (high) using the model's recommended threshold by default.
     Score {
         /// Input .las/.laz files or directories containing tiles.
         #[arg(required = true)]
@@ -52,9 +53,14 @@ enum Commands {
         #[arg(long, default_value_t = 2.0)]
         cluster_tolerance: f64,
 
-        /// Optional: also overwrite Classification with 7 (low) / 18 (high) where NoiseProb >= threshold.
+        /// Override the probability threshold for classifying points as Class 7 (low) / 18 (high)
+        /// (defaults to the model's recommended_threshold).
         #[arg(long)]
         classify_threshold: Option<f32>,
+
+        /// Score only: write the `NoiseProb` ExtraBytes VLR without modifying point Classification.
+        #[arg(long, conflicts_with = "classify_threshold")]
+        score_only: bool,
 
         /// Recurse into subdirectories when an input is a directory.
         #[arg(short, long)]
@@ -136,6 +142,7 @@ fn main() -> Result<()> {
             buffer,
             cluster_tolerance,
             classify_threshold,
+            score_only,
             recursive,
             skip_existing,
             quiet,
@@ -148,21 +155,36 @@ fn main() -> Result<()> {
             configure_threads(threads)?;
 
             let loaded_model = NoiseModel::from_json_path(&model)?;
+            let effective_classify_threshold = if score_only {
+                None
+            } else {
+                Some(classify_threshold.unwrap_or(loaded_model.recommended_threshold))
+            };
             let files = discover_las_files(&inputs, recursive)?;
             if !quiet {
-                eprintln!(
-                    "Loaded model ({} folds, {} trees, rec. threshold {:.4}); scoring {} tile(s)...",
-                    loaded_model.folds.len(),
-                    loaded_model.total_trees(),
-                    loaded_model.recommended_threshold,
-                    files.len()
-                );
+                match effective_classify_threshold {
+                    Some(thr) => eprintln!(
+                        "Loaded model ({} folds, {} trees, rec. threshold {:.4}); classifying at threshold {:.4} across {} tile(s)...",
+                        loaded_model.folds.len(),
+                        loaded_model.total_trees(),
+                        loaded_model.recommended_threshold,
+                        thr,
+                        files.len()
+                    ),
+                    None => eprintln!(
+                        "Loaded model ({} folds, {} trees, rec. threshold {:.4}); scoring only across {} tile(s)...",
+                        loaded_model.folds.len(),
+                        loaded_model.total_trees(),
+                        loaded_model.recommended_threshold,
+                        files.len()
+                    ),
+                }
             }
 
             let opts = ScoreOptions {
                 buffer_m: buffer,
                 skip_existing,
-                classify_threshold,
+                classify_threshold: effective_classify_threshold,
                 feature_params: FeatureParams {
                     cluster_tolerance,
                     ..FeatureParams::default()
@@ -184,11 +206,20 @@ fn main() -> Result<()> {
                 .sum();
 
             if !quiet {
-                eprintln!(
-                    "Scored {scored}/{} tiles ({total_pts} points, {total_flagged} >= threshold) -> {}",
-                    reports.len(),
-                    out_dir.display()
-                );
+                match effective_classify_threshold {
+                    Some(thr) => eprintln!(
+                        "Scored {scored}/{} tiles ({total_pts} points, {total_flagged} classified >= {:.4}) -> {}",
+                        reports.len(),
+                        thr,
+                        out_dir.display()
+                    ),
+                    None => eprintln!(
+                        "Scored {scored}/{} tiles ({total_pts} points, {total_flagged} >= rec. threshold {:.4}; score-only) -> {}",
+                        reports.len(),
+                        loaded_model.recommended_threshold,
+                        out_dir.display()
+                    ),
+                }
                 if timings && scored > 0 {
                     let mut sum = TileTimings::default();
                     for r in reports.iter().filter(|r| !r.skipped) {

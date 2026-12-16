@@ -1,6 +1,6 @@
 # `lns` — LiDAR Noise Scorer CLI
 
-A standalone, zero-dependency Rust CLI (`lns` / `lns.exe`) that scores aerial LiDAR `.las`/`.laz` tiles with an exported LightGBM model JSON and writes a standard LAS 1.4 `float32` **`NoiseProb`** ExtraBytes VLR (`LASF_Spec`, Record ID `4`) while preserving the original file's header, CRS/WKT VLRs, offsets/scales, point format, and existing extra dimensions (such as Riegl `Reflectance`, `Amplitude`, `Deviation`, and `Pulse width`).
+A standalone, zero-dependency Rust CLI (`lns` / `lns.exe`) that scores aerial LiDAR `.las`/`.laz` tiles with an exported LightGBM model JSON, writes a standard LAS 1.4 `float32` **`NoiseProb`** ExtraBytes VLR (`LASF_Spec`, Record ID `4`), and classifies points at or above the model's `recommended_threshold` as ASPRS Class `7` (low noise) or `18` (high noise) by default, while preserving the original file's header, CRS/WKT VLRs, offsets/scales, point format, and existing extra dimensions (such as Riegl `Reflectance`, `Amplitude`, `Deviation`, and `Pulse width`).
 
 No Python, Conda/Pixi, PDAL, or Docker installation is required to run `lns`.
 
@@ -13,14 +13,17 @@ Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and
 ### Score a folder of LAZ tiles (Windows PowerShell)
 
 ```powershell
-# Adds NoiseProb ExtraBytes VLR to every tile without modifying Classification
+# Adds NoiseProb ExtraBytes VLR and classifies points >= model's recommended_threshold as Class 7 / 18
 .\lns.exe score C:\data\tiles --model C:\models\model.json.gz --out-dir C:\data\scored
+
+# Override the classification threshold (instead of using the model's recommended_threshold)
+.\lns.exe score C:\data\tiles -m C:\models\model.json.gz -o C:\data\scored --classify-threshold 0.5
+
+# Score only: write NoiseProb ExtraBytes VLR without modifying Classification
+.\lns.exe score C:\data\tiles -m C:\models\model.json.gz -o C:\data\scored --score-only
 
 # Resumable batch run (skip already-scored tiles) with explicit thread cap
 .\lns.exe score C:\data\tiles -m C:\models\model.json.gz -o C:\data\scored --skip-existing --threads 8
-
-# Optional: also classify points >= threshold as Class 7 (low) or Class 18 (high)
-.\lns.exe score C:\data\tiles -m C:\models\model.json.gz -o C:\data\scored --classify-threshold 0.5
 
 # High-throughput server run: 3 concurrent tile workers, exact early-exit, and per-stage timings
 ./lns-linux-x86_64 score /data/tiles -m model.json.gz -o /data/scored --threads 16 --tile-workers 3 --early-exit 0.005 --timings
@@ -46,7 +49,8 @@ Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and
 | `-o, --out-dir <DIR>` | *(required)* | Output directory for scored LAS/LAZ files |
 | `--buffer <METERS>` | `20.0` | Distance pulled from touching neighbor tiles to prevent tile-edge artifacts (`0` to disable) |
 | `--cluster-tolerance <METERS>` | `2.0` | Euclidean clustering tolerance for `log_cluster_size` (must match training) |
-| `--classify-threshold <PROB>` | *(none)* | If set, overwrites `Classification` with `7` (`RoughHAG <= 0`) or `18` (`RoughHAG > 0`) for `NoiseProb >= threshold` |
+| `--classify-threshold <PROB>` | model's `recommended_threshold` | Override the probability threshold for overwriting `Classification` with `7` (`RoughHAG <= 0`) or `18` (`RoughHAG > 0`) for `NoiseProb >= threshold` |
+| `--score-only` | `false` | Write only the `NoiseProb` ExtraBytes VLR without modifying `Classification` (conflicts with `--classify-threshold`) |
 | `-r, --recursive` | `false` | Recurse into subdirectories when an input is a directory |
 | `--skip-existing` | `false` | Skip tiles whose output file already exists in `--out-dir` |
 | `--threads <N>` | all CPUs | Cap Rayon worker threads |
