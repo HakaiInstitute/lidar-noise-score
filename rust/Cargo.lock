@@ -508,6 +508,7 @@ dependencies = [
  "array-init",
  "az",
  "fixed",
+ "log",
  "nonmax",
  "num-traits",
  "rayon",

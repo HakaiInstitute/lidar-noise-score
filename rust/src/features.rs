@@ -2,9 +2,13 @@
 
 use std::collections::HashMap;
 use std::num::NonZero;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use kiddo::{ImmutableKdTree, SquaredEuclidean};
+
+type KdTree3D = ImmutableKdTree<f32, 3>;
+type KdTree2D = ImmutableKdTree<f32, 2>;
 use nalgebra::Matrix3;
 use rayon::prelude::*;
 
@@ -187,6 +191,27 @@ impl VoxelMap {
         self.vals[slot] = val;
     }
 
+    /// Insert `sw` for `key`, or mark the slot mixed (`i32::MIN as u32`) if a different swath already exists.
+    #[inline(always)]
+    fn insert_or_mark_mixed(&mut self, key: u64, sw: i32) {
+        let mut slot = Self::hash(key) & self.mask;
+        loop {
+            let k = self.keys[slot];
+            if k == u64::MAX {
+                self.keys[slot] = key;
+                self.vals[slot] = sw as u32;
+                return;
+            }
+            if k == key {
+                if self.vals[slot] as i32 != sw {
+                    self.vals[slot] = i32::MIN as u32;
+                }
+                return;
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
     #[inline(always)]
     fn get(&self, key: u64) -> Option<u32> {
         let mut slot = Self::hash(key) & self.mask;
@@ -229,6 +254,102 @@ fn percentile_sorted(sorted: &[f32], q: f32) -> f32 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
+/// Compute 3 ordered percentiles (`q1 < q2 < q3`) in-place in O(len) using `select_nth_unstable_by`
+/// (bit-exact with full sort + `percentile_sorted`, much faster on medium/large buffers).
+#[inline]
+fn percentiles_3_in_place(buf: &mut [f32], q1: f32, q2: f32, q3: f32) -> (f32, f32, f32) {
+    let len = buf.len();
+    if len == 0 {
+        return (f32::NAN, f32::NAN, f32::NAN);
+    }
+    if len == 1 {
+        let v = buf[0];
+        return (v, v, v);
+    }
+    if len <= 32 {
+        buf.sort_unstable_by(f32::total_cmp);
+        return (
+            percentile_sorted(buf, q1),
+            percentile_sorted(buf, q2),
+            percentile_sorted(buf, q3),
+        );
+    }
+
+    let n1 = (len - 1) as f32;
+    let p1 = (q1 / 100.0) * n1;
+    let lo1 = p1.floor() as usize;
+    let hi1 = p1.ceil() as usize;
+    let f1 = p1 - (lo1 as f32);
+
+    let p2 = (q2 / 100.0) * n1;
+    let lo2 = p2.floor() as usize;
+    let hi2 = p2.ceil() as usize;
+    let f2 = p2 - (lo2 as f32);
+
+    let p3 = (q3 / 100.0) * n1;
+    let lo3 = p3.floor() as usize;
+    let hi3 = p3.ceil() as usize;
+    let f3 = p3 - (lo3 as f32);
+
+    // 1. Partition around q2 (median)
+    buf.select_nth_unstable_by(lo2, f32::total_cmp);
+    let v2_lo = buf[lo2];
+    let v2 = if hi2 > lo2 {
+        let v2_hi = buf[lo2 + 1..]
+            .iter()
+            .copied()
+            .min_by(f32::total_cmp)
+            .unwrap();
+        v2_lo * (1.0 - f2) + v2_hi * f2
+    } else {
+        v2_lo
+    };
+
+    // 2. Partition left half [0..lo2] around q1
+    let v1 = if lo1 < lo2 {
+        buf[..lo2].select_nth_unstable_by(lo1, f32::total_cmp);
+        let v1_lo = buf[lo1];
+        if hi1 > lo1 {
+            let v1_hi = if hi1 == lo2 {
+                v2_lo
+            } else {
+                buf[lo1 + 1..lo2]
+                    .iter()
+                    .copied()
+                    .min_by(f32::total_cmp)
+                    .unwrap()
+            };
+            v1_lo * (1.0 - f1) + v1_hi * f1
+        } else {
+            v1_lo
+        }
+    } else {
+        // Only possible if q1 == q2
+        v2
+    };
+
+    // 3. Partition right half [lo2+1..len] around q3
+    let v3 = if lo3 > lo2 {
+        let rel = lo3 - (lo2 + 1);
+        buf[lo2 + 1..].select_nth_unstable_by(rel, f32::total_cmp);
+        let v3_lo = buf[lo3];
+        if hi3 > lo3 {
+            let v3_hi = buf[lo3 + 1..]
+                .iter()
+                .copied()
+                .min_by(f32::total_cmp)
+                .unwrap();
+            v3_lo * (1.0 - f3) + v3_hi * f3
+        } else {
+            v3_lo
+        }
+    } else {
+        v2
+    };
+
+    (v1, v2, v3)
+}
+
 fn robust_z_per_group(values: &[f32], groups: &[i32], core_n: usize) -> Vec<f32> {
     let mut by_group: HashMap<i32, Vec<u32>> = HashMap::new();
     for (i, &g) in groups.iter().enumerate() {
@@ -236,38 +357,34 @@ fn robust_z_per_group(values: &[f32], groups: &[i32], core_n: usize) -> Vec<f32>
     }
 
     let groups_vec: Vec<Vec<u32>> = by_group.into_values().collect();
-    let stats: Vec<(f32, f32)> = groups_vec
-        .par_iter()
-        .map(|indices| {
-            let mut scratch: Vec<f32> = indices
-                .iter()
-                .map(|&i| values[i as usize])
-                .filter(|v| v.is_finite())
-                .collect();
-            if scratch.is_empty() {
-                return (f32::NAN, 1.0);
-            }
-            scratch.sort_unstable_by(f32::total_cmp);
-            let med = percentile_sorted(&scratch, 50.0);
-            let q25 = percentile_sorted(&scratch, 25.0);
-            let q75 = percentile_sorted(&scratch, 75.0);
-            (med, (q75 - q25) + EPS)
-        })
-        .collect();
-
     let mut out = vec![0.0f32; core_n];
-    for (indices, (med, denom)) in groups_vec.iter().zip(stats.iter()) {
-        if !med.is_finite() {
-            continue;
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+
+    groups_vec.par_iter().for_each(|indices| {
+        let mut scratch: Vec<f32> = indices
+            .iter()
+            .map(|&i| values[i as usize])
+            .filter(|v| v.is_finite())
+            .collect();
+        if scratch.is_empty() {
+            return;
         }
-        let inv_denom = 1.0 / *denom;
+        let (q25, med, q75) = percentiles_3_in_place(&mut scratch, 25.0, 50.0, 75.0);
+        if !med.is_finite() {
+            return;
+        }
+        let inv_denom = 1.0 / ((q75 - q25) + EPS);
         for &idx in indices {
             let i = idx as usize;
             if i < core_n {
-                out[i] = (values[i] - *med) * inv_denom;
+                // SAFETY: `groups_vec` partitions `0..groups.len()`, so every `i < core_n` is unique.
+                unsafe {
+                    out_ptr.write(i, (values[i] - med) * inv_denom);
+                }
             }
         }
-    }
+    });
+
     out
 }
 
@@ -321,31 +438,6 @@ fn compute_grid_stats(
     core_n: usize,
 ) -> GridStats {
     let groups = build_2d_cell_groups(x, y, cell);
-    let cell_stats: Vec<[f32; 5]> = groups
-        .ranges
-        .par_iter()
-        .map_init(
-            || (Vec::with_capacity(64), Vec::with_capacity(64)),
-            |(zbuf, ibuf), &(s, e)| {
-                zbuf.clear();
-                ibuf.clear();
-                for &idx in &groups.order[s as usize..e as usize] {
-                    let i = idx as usize;
-                    zbuf.push(z[i] as f32);
-                    ibuf.push(intensity[i]);
-                }
-                zbuf.sort_unstable_by(f32::total_cmp);
-                ibuf.sort_unstable_by(f32::total_cmp);
-
-                let zp05 = percentile_sorted(zbuf, 5.0);
-                let zp50 = percentile_sorted(zbuf, 50.0);
-                let zp95 = percentile_sorted(zbuf, 95.0);
-                let imed = percentile_sorted(ibuf, 50.0);
-                let iiqr = percentile_sorted(ibuf, 75.0) - percentile_sorted(ibuf, 25.0);
-                [zp05, zp50, zp95, imed, iiqr]
-            },
-        )
-        .collect();
 
     let mut dz_p05 = vec![0.0f32; core_n];
     let mut dz_p50 = vec![0.0f32; core_n];
@@ -353,25 +445,46 @@ fn compute_grid_stats(
     let mut i_ratio = vec![0.0f32; core_n];
     let mut i_local_z = vec![0.0f32; core_n];
 
-    for (&(s, e), st) in groups.ranges.iter().zip(cell_stats.iter()) {
-        let zp05 = st[0];
-        let zp50 = st[1];
-        let zp95 = st[2];
-        let imed = st[3];
-        let inv_imed1 = 1.0 / (imed + 1.0);
-        let inv_iiqr1 = 1.0 / (st[4] + 1.0);
-        for &idx in &groups.order[s as usize..e as usize] {
-            let i = idx as usize;
-            if i < core_n {
-                let zi = z[i] as f32;
-                dz_p05[i] = zi - zp05;
-                dz_p50[i] = zi - zp50;
-                dz_p95[i] = zi - zp95;
-                i_ratio[i] = intensity[i] * inv_imed1;
-                i_local_z[i] = (intensity[i] - imed) * inv_iiqr1;
+    let p05_ptr = SyncMutPtr(dz_p05.as_mut_ptr());
+    let p50_ptr = SyncMutPtr(dz_p50.as_mut_ptr());
+    let p95_ptr = SyncMutPtr(dz_p95.as_mut_ptr());
+    let ir_ptr = SyncMutPtr(i_ratio.as_mut_ptr());
+    let iz_ptr = SyncMutPtr(i_local_z.as_mut_ptr());
+
+    groups.ranges.par_iter().for_each_init(
+        || (Vec::with_capacity(128), Vec::with_capacity(128)),
+        |(zbuf, ibuf), &(s, e)| {
+            let slice = &groups.order[s as usize..e as usize];
+            zbuf.clear();
+            ibuf.clear();
+            for &idx in slice {
+                let i = idx as usize;
+                zbuf.push(z[i] as f32);
+                ibuf.push(intensity[i]);
             }
-        }
-    }
+
+            let (zp05, zp50, zp95) = percentiles_3_in_place(zbuf, 5.0, 50.0, 95.0);
+            let (iq25, imed, iq75) = percentiles_3_in_place(ibuf, 25.0, 50.0, 75.0);
+            let inv_imed1 = 1.0 / (imed + 1.0);
+            let inv_iiqr1 = 1.0 / ((iq75 - iq25) + 1.0);
+
+            for &idx in slice {
+                let i = idx as usize;
+                if i < core_n {
+                    let zi = z[i] as f32;
+                    let ii = intensity[i];
+                    // SAFETY: `groups.order` is a bijection on `0..n`.
+                    unsafe {
+                        p05_ptr.write(i, zi - zp05);
+                        p50_ptr.write(i, zi - zp50);
+                        p95_ptr.write(i, zi - zp95);
+                        ir_ptr.write(i, ii * inv_imed1);
+                        iz_ptr.write(i, (ii - imed) * inv_iiqr1);
+                    }
+                }
+            }
+        },
+    );
 
     GridStats {
         groups,
@@ -384,45 +497,42 @@ fn compute_grid_stats(
 }
 
 fn cell_local_z_grouped(values: &[f32], groups: &CellGroups, core_n: usize) -> Vec<f32> {
-    let cell_stats: Vec<(f32, f32)> = groups
-        .ranges
-        .par_iter()
-        .map_init(
-            || Vec::with_capacity(64),
-            |buf, &(s, e)| {
-                buf.clear();
-                for &idx in &groups.order[s as usize..e as usize] {
-                    let v = values[idx as usize];
-                    if v.is_finite() {
-                        buf.push(v);
-                    }
-                }
-                if buf.is_empty() {
-                    return (f32::NAN, 1.0);
-                }
-                buf.sort_unstable_by(f32::total_cmp);
-                let med = percentile_sorted(buf, 50.0);
-                let iqr = percentile_sorted(buf, 75.0) - percentile_sorted(buf, 25.0);
-                (med, 1.0 / (iqr + 1.0))
-            },
-        )
-        .collect();
-
     let mut out = vec![f32::NAN; core_n];
-    for (&(s, e), &(med, inv_denom)) in groups.ranges.iter().zip(cell_stats.iter()) {
-        if !med.is_finite() {
-            continue;
-        }
-        for &idx in &groups.order[s as usize..e as usize] {
-            let i = idx as usize;
-            if i < core_n {
-                let v = values[i];
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+
+    groups.ranges.par_iter().for_each_init(
+        || Vec::with_capacity(128),
+        |buf, &(s, e)| {
+            let slice = &groups.order[s as usize..e as usize];
+            buf.clear();
+            for &idx in slice {
+                let v = values[idx as usize];
                 if v.is_finite() {
-                    out[i] = (v - med) * inv_denom;
+                    buf.push(v);
                 }
             }
-        }
-    }
+            if buf.is_empty() {
+                return;
+            }
+            let (q25, med, q75) = percentiles_3_in_place(buf, 25.0, 50.0, 75.0);
+            if !med.is_finite() {
+                return;
+            }
+            let inv_denom = 1.0 / ((q75 - q25) + 1.0);
+            for &idx in slice {
+                let i = idx as usize;
+                if i < core_n {
+                    let v = values[i];
+                    if v.is_finite() {
+                        // SAFETY: `groups.order` is a bijection on `0..n`.
+                        unsafe {
+                            out_ptr.write(i, (v - med) * inv_denom);
+                        }
+                    }
+                }
+            }
+        },
+    );
     out
 }
 
@@ -457,27 +567,43 @@ fn compute_elm_low(x: &[f64], y: &[f64], z: &[f64], cell: f64, threshold: f64) -
             }
         }
 
-        let flagged: Vec<u32> = ranges
+        let flagged_chunks: Vec<Vec<u32>> = ranges
             .par_iter()
-            .flat_map_iter(|&(s, e)| {
-                let m = e - s;
-                let mut indices: Vec<u32> = pairs[s..e].iter().map(|&(_, idx)| idx).collect();
-                indices.sort_unstable_by(|&a, &b| z[a as usize].total_cmp(&z[b as usize]));
-                let max_low_cluster = (m / 3).clamp(1, 8).min(m - 1);
-                let mut low_end = 0usize;
-                for k in (0..max_low_cluster).rev() {
-                    if z[indices[k + 1] as usize] - z[indices[k] as usize] > threshold {
-                        low_end = k + 1;
-                        break;
+            .map_init(
+                || Vec::<u32>::with_capacity(64),
+                |indices, &(s, e)| {
+                    let m = e - s;
+                    indices.clear();
+                    for &(_, idx) in &pairs[s..e] {
+                        indices.push(idx);
                     }
-                }
-                indices.truncate(low_end);
-                indices
-            })
+                    let max_low_cluster = (m / 3).clamp(1, 8).min(m - 1);
+                    let cmp_z = |&a: &u32, &b: &u32| z[a as usize].total_cmp(&z[b as usize]);
+                    // Only the lowest `max_low_cluster + 1` (at most 9) points are needed
+                    if m > max_low_cluster + 1 {
+                        indices.select_nth_unstable_by(max_low_cluster, cmp_z);
+                    }
+                    indices[..=max_low_cluster].sort_unstable_by(cmp_z);
+                    let mut low_end = 0usize;
+                    for k in (0..max_low_cluster).rev() {
+                        if z[indices[k + 1] as usize] - z[indices[k] as usize] > threshold {
+                            low_end = k + 1;
+                            break;
+                        }
+                    }
+                    if low_end == 0 {
+                        Vec::new()
+                    } else {
+                        indices[..low_end].to_vec()
+                    }
+                },
+            )
             .collect();
 
-        for idx in flagged {
-            out[idx as usize] = 1.0;
+        for chunk in flagged_chunks {
+            for idx in chunk {
+                out[idx as usize] = 1.0;
+            }
         }
     }
     out
@@ -519,6 +645,59 @@ impl UnionFind {
         }
         self.parent[rb as usize] = ra;
         self.size[ra as usize] += self.size[rb as usize];
+    }
+}
+
+/// Lock-free parallel disjoint-set union (union-by-smaller-index with path halving).
+///
+/// Invariant: `parent[x] <= x` always decreases monotonically, so cycles are impossible and
+/// concurrent `union` calls converge to the exact same connected components as serial DSU.
+struct AtomicUnionFind {
+    parent: Vec<AtomicU32>,
+}
+
+impl AtomicUnionFind {
+    fn new(n: usize) -> Self {
+        let parent = (0..n as u32).map(AtomicU32::new).collect();
+        Self { parent }
+    }
+
+    #[inline(always)]
+    fn find(&self, mut x: u32) -> u32 {
+        loop {
+            let p = self.parent[x as usize].load(Ordering::Relaxed);
+            if p == x {
+                return x;
+            }
+            let gp = self.parent[p as usize].load(Ordering::Relaxed);
+            if gp != p {
+                let _ = self.parent[x as usize].compare_exchange_weak(
+                    p,
+                    gp,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+            x = gp;
+        }
+    }
+
+    #[inline(always)]
+    fn union(&self, mut a: u32, mut b: u32) {
+        loop {
+            a = self.find(a);
+            b = self.find(b);
+            if a == b {
+                return;
+            }
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            if self.parent[hi as usize]
+                .compare_exchange_weak(hi, lo, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -577,57 +756,99 @@ fn compute_log_cluster_size(
         vmap.insert(key, vi as u32);
     }
 
-    // Store XYZ in voxel-sorted order for cache-friendly inner loops
-    let mut sx = Vec::with_capacity(n);
-    let mut sy = Vec::with_capacity(n);
-    let mut sz = Vec::with_capacity(n);
-    for &idx in &order {
-        let i = idx as usize;
-        sx.push(x[i]);
-        sy.push(y[i]);
-        sz.push(z[i]);
-    }
+    // Gather XYZ in voxel-sorted order in parallel for cache-friendly inner loops
+    let mut sx = vec![0.0f64; n];
+    let mut sy = vec![0.0f64; n];
+    let mut sz = vec![0.0f64; n];
+    sx.par_iter_mut()
+        .zip(sy.par_iter_mut())
+        .zip(sz.par_iter_mut())
+        .zip(order.par_iter())
+        .for_each(|(((dx, dy), dz), &orig)| {
+            let i = orig as usize;
+            *dx = x[i];
+            *dy = y[i];
+            *dz = z[i];
+        });
 
-    let mut uf = UnionFind::new(n);
-    let mut single_comp = vec![false; voxels.len()];
+    let uf = AtomicUnionFind::new(n);
 
-    // Pass 1: intra-voxel connections (in sorted-index space)
-    for (vi, &(_, s, e)) in voxels.iter().enumerate() {
-        let s = s as usize;
-        let e = e as usize;
-        if e - s <= 1 {
-            single_comp[vi] = true;
-            continue;
-        }
-        for a in s..e {
-            let ax = sx[a];
-            let ay = sy[a];
-            let az = sz[a];
-            let ra = uf.find(a as u32);
-            for b in (a + 1)..e {
-                if ra == uf.find(b as u32) {
-                    continue;
+    // Pass 1 (parallel): per-voxel tight AABB + intra-voxel connections
+    let voxel_meta: Vec<([f64; 6], bool)> = voxels
+        .par_iter()
+        .map(|&(_, s, e)| {
+            let s = s as usize;
+            let e = e as usize;
+            let mut min_x = sx[s];
+            let mut max_x = min_x;
+            let mut min_y = sy[s];
+            let mut max_y = min_y;
+            let mut min_z = sz[s];
+            let mut max_z = min_z;
+            for a in (s + 1)..e {
+                let ax = sx[a];
+                let ay = sy[a];
+                let az = sz[a];
+                if ax < min_x { min_x = ax; }
+                if ax > max_x { max_x = ax; }
+                if ay < min_y { min_y = ay; }
+                if ay > max_y { max_y = ay; }
+                if az < min_z { min_z = az; }
+                if az > max_z { max_z = az; }
+            }
+            let bbox = [min_x, max_x, min_y, max_y, min_z, max_z];
+            if e - s <= 1 {
+                return (bbox, true);
+            }
+            let span_x = max_x - min_x;
+            let span_y = max_y - min_y;
+            let span_z = max_z - min_z;
+            if span_x * span_x + span_y * span_y + span_z * span_z <= tol_sq {
+                // Entire voxel fits within `tolerance`: connect all to `s` in O(m)
+                for a in (s + 1)..e {
+                    uf.parent[a].store(s as u32, Ordering::Relaxed);
                 }
-                let dx = ax - sx[b];
-                let dy = ay - sy[b];
-                let dz = az - sz[b];
-                if dx * dx + dy * dy + dz * dz <= tol_sq {
-                    uf.union(a as u32, b as u32);
+                return (bbox, true);
+            }
+
+            let mut merges = 0usize;
+            let need = (e - s) - 1;
+            'intra: for a in s..e {
+                let ax = sx[a];
+                let ay = sy[a];
+                let az = sz[a];
+                let mut ra = uf.find(a as u32);
+                for b in (a + 1)..e {
+                    let rb = uf.find(b as u32);
+                    if ra == rb {
+                        continue;
+                    }
+                    let dx = ax - sx[b];
+                    let dy = ay - sy[b];
+                    let dz = az - sz[b];
+                    if dx * dx + dy * dy + dz * dz <= tol_sq {
+                        uf.union(ra, rb);
+                        ra = uf.find(a as u32);
+                        merges += 1;
+                        if merges == need {
+                            break 'intra;
+                        }
+                    }
                 }
             }
-        }
-        let r0 = uf.find(s as u32);
-        let mut all_same = true;
-        for a in (s + 1)..e {
-            if uf.find(a as u32) != r0 {
-                all_same = false;
-                break;
+            let r0 = uf.find(s as u32);
+            let mut all_same = true;
+            for a in (s + 1)..e {
+                if uf.find(a as u32) != r0 {
+                    all_same = false;
+                    break;
+                }
             }
-        }
-        single_comp[vi] = all_same;
-    }
+            (bbox, all_same)
+        })
+        .collect();
 
-    // Pass 2: 13 forward neighbor voxels with exact single-component early-out
+    // Pass 2 (parallel): 13 forward neighbor voxels with AABB pruning + single-comp early-out
     const FORWARD_OFFSETS: [(i64, i64, i64); 13] = [
         (0, 0, 1),
         (0, 1, -1),
@@ -644,11 +865,11 @@ fn compute_log_cluster_size(
         (1, 1, 1),
     ];
 
-    for (vi, &(key, s1, e1)) in voxels.iter().enumerate() {
+    voxels.par_iter().enumerate().for_each(|(vi, &(key, s1, e1))| {
         let (gx, gy, gz) = unpack_3d(key);
         let s1 = s1 as usize;
         let e1 = e1 as usize;
-        let sc1 = single_comp[vi];
+        let (b1, sc1) = voxel_meta[vi];
 
         for &(ox, oy, oz) in &FORWARD_OFFSETS {
             let nx = gx as i64 + ox;
@@ -660,14 +881,25 @@ fn compute_log_cluster_size(
             let Some(vj) = vmap.get(pack_3d(nx as u64, ny as u64, nz as u64)) else {
                 continue;
             };
-            let (_, s2, e2) = voxels[vj as usize];
+            let vji = vj as usize;
+            let (_, s2, e2) = voxels[vji];
             let s2 = s2 as usize;
             let e2 = e2 as usize;
+            let (b2, sc2) = voxel_meta[vji];
 
-            if sc1 && single_comp[vj as usize] {
-                if uf.find(s1 as u32) == uf.find(s2 as u32) {
-                    continue;
-                }
+            if sc1 && sc2 && uf.find(s1 as u32) == uf.find(s2 as u32) {
+                continue;
+            }
+
+            // O(1) exact AABB-to-AABB minimum squared distance pruning
+            let gdx = (b1[0] - b2[1]).max(b2[0] - b1[1]).max(0.0);
+            let gdy = (b1[2] - b2[3]).max(b2[2] - b1[3]).max(0.0);
+            let gdz = (b1[4] - b2[5]).max(b2[4] - b1[5]).max(0.0);
+            if gdx * gdx + gdy * gdy + gdz * gdz > tol_sq {
+                continue;
+            }
+
+            if sc1 && sc2 {
                 'pair: for a in s1..e1 {
                     let ax = sx[a];
                     let ay = sy[a];
@@ -688,29 +920,45 @@ fn compute_log_cluster_size(
                     let ay = sy[a];
                     let az = sz[a];
                     for b in s2..e2 {
-                        if uf.find(a as u32) == uf.find(b as u32) {
+                        let ra = uf.find(a as u32);
+                        let rb = uf.find(b as u32);
+                        if ra == rb {
                             continue;
                         }
                         let dx = ax - sx[b];
                         let dy = ay - sy[b];
                         let dz = az - sz[b];
                         if dx * dx + dy * dy + dz * dz <= tol_sq {
-                            uf.union(a as u32, b as u32);
+                            uf.union(ra, rb);
                         }
                     }
                 }
             }
         }
+    });
+
+    // Finalize roots and count component sizes
+    let mut roots = vec![0u32; n];
+    roots.par_iter_mut().enumerate().for_each(|(i, r)| {
+        *r = uf.find(i as u32);
+    });
+    let mut sizes = vec![0u32; n];
+    for &r in &roots {
+        sizes[r as usize] += 1;
     }
 
     let mut out = vec![0.0f32; core_n];
-    for (sorted_idx, &orig_idx) in order.iter().enumerate() {
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+    order.par_iter().enumerate().for_each(|(sorted_idx, &orig_idx)| {
         let orig = orig_idx as usize;
         if orig < core_n {
-            let root = uf.find(sorted_idx as u32);
-            out[orig] = (uf.size[root as usize] as f32).ln_1p();
+            let sz = sizes[roots[sorted_idx] as usize];
+            // SAFETY: `order` is a bijection on `0..n`.
+            unsafe {
+                out_ptr.write(orig, (sz as f32).ln_1p());
+            }
         }
-    }
+    });
     out
 }
 
@@ -783,7 +1031,8 @@ fn compute_log_cluster_size_fallback(
 }
 
 /// Van Herk / Gil-Werman O(len) 1D sliding-window min/max (3 comparisons per element,
-/// independent of window radius `r`, bit-exact with clamped boundaries).
+/// independent of window radius `r`, zero inner-loop integer divisions, bit-exact with clamped
+/// boundaries).
 #[inline]
 fn sliding_1d_van_herk(
     src: &[f64],
@@ -814,25 +1063,169 @@ fn sliding_1d_van_herk(
         b_start = b_end;
     }
 
-    for i in 0..len {
-        let lo = i.saturating_sub(r);
-        let hi = (i + r).min(len - 1);
-        let b_lo = lo / w;
-        let b_hi = hi / w;
-        dst[i] = if b_lo < b_hi {
-            op(suffix[lo], prefix[hi])
-        } else if lo == b_lo * w {
-            prefix[hi]
-        } else {
+    if w >= len {
+        // Every element's window spans at most one block boundary (single block [0..len))
+        for i in 0..len {
+            let lo = i.saturating_sub(r);
+            let hi = (i + r).min(len - 1);
+            dst[i] = if lo == 0 {
+                prefix[hi]
+            } else if hi == len - 1 {
+                suffix[lo]
+            } else {
+                op(suffix[lo], prefix[hi])
+            };
+        }
+        return;
+    }
+
+    // Left boundary: lo == 0, hi == i + r < w (always inside block 0)
+    for i in 0..r {
+        dst[i] = prefix[i + r];
+    }
+    // Branchless, division-free interior: hi - lo == w - 1
+    for i in r..(len - r) {
+        dst[i] = op(suffix[i - r], prefix[i + r]);
+    }
+    // Right boundary: hi == len - 1
+    let last_block_start = ((len - 1) / w) * w;
+    for i in (len - r)..len {
+        let lo = i - r;
+        dst[i] = if lo >= last_block_start {
             suffix[lo]
+        } else {
+            op(suffix[lo], prefix[len - 1])
         };
     }
 }
 
-/// Separable O(W*H) van Herk morphological erosion/dilation (parallelized across rows/columns).
-fn morph_1d(src: &[f64], dst: &mut [f64], rows: usize, cols: usize, r: usize, is_min: bool) {
-    let mut tmp = vec![0.0f64; rows * cols];
+/// Vertical 1D van Herk pass over a strip of `c_len <= 16` contiguous columns with ZERO matrix
+/// transpose: every row access touches a contiguous cache line and auto-vectorizes across columns.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sliding_vertical_strip(
+    src: &[f64],
+    dst_ptr: SyncMutPtrF64,
+    rows: usize,
+    cols: usize,
+    c0: usize,
+    c_len: usize,
+    r: usize,
+    is_min: bool,
+    prefix: &mut [[f64; 16]],
+    suffix: &mut [[f64; 16]],
+) {
+    if rows == 0 {
+        return;
+    }
+    let w = 2 * r + 1;
+    let op = |a: f64, b: f64| if is_min { a.min(b) } else { a.max(b) };
 
+    let mut b_start = 0usize;
+    while b_start < rows {
+        let b_end = (b_start + w).min(rows);
+        let s0 = b_start * cols + c0;
+        for dc in 0..c_len {
+            prefix[b_start][dc] = src[s0 + dc];
+        }
+        for row in (b_start + 1)..b_end {
+            let s = row * cols + c0;
+            for dc in 0..c_len {
+                prefix[row][dc] = op(prefix[row - 1][dc], src[s + dc]);
+            }
+        }
+        let s_last = (b_end - 1) * cols + c0;
+        for dc in 0..c_len {
+            suffix[b_end - 1][dc] = src[s_last + dc];
+        }
+        for row in (b_start..(b_end - 1)).rev() {
+            let s = row * cols + c0;
+            for dc in 0..c_len {
+                suffix[row][dc] = op(src[s + dc], suffix[row + 1][dc]);
+            }
+        }
+        b_start = b_end;
+    }
+
+    if w >= rows {
+        for row in 0..rows {
+            let lo = row.saturating_sub(r);
+            let hi = (row + r).min(rows - 1);
+            let d = row * cols + c0;
+            if lo == 0 {
+                for dc in 0..c_len {
+                    unsafe { dst_ptr.write(d + dc, prefix[hi][dc]); }
+                }
+            } else if hi == rows - 1 {
+                for dc in 0..c_len {
+                    unsafe { dst_ptr.write(d + dc, suffix[lo][dc]); }
+                }
+            } else {
+                for dc in 0..c_len {
+                    unsafe { dst_ptr.write(d + dc, op(suffix[lo][dc], prefix[hi][dc])); }
+                }
+            }
+        }
+        return;
+    }
+
+    for row in 0..r {
+        let d = row * cols + c0;
+        let p = &prefix[row + r];
+        for dc in 0..c_len {
+            unsafe { dst_ptr.write(d + dc, p[dc]); }
+        }
+    }
+    for row in r..(rows - r) {
+        let d = row * cols + c0;
+        let sf = &suffix[row - r];
+        let pf = &prefix[row + r];
+        for dc in 0..c_len {
+            unsafe { dst_ptr.write(d + dc, op(sf[dc], pf[dc])); }
+        }
+    }
+    let last_block_start = ((rows - 1) / w) * w;
+    for row in (rows - r)..rows {
+        let d = row * cols + c0;
+        let lo = row - r;
+        if lo >= last_block_start {
+            let sf = &suffix[lo];
+            for dc in 0..c_len {
+                unsafe { dst_ptr.write(d + dc, sf[dc]); }
+            }
+        } else {
+            let sf = &suffix[lo];
+            let pf = &prefix[rows - 1];
+            for dc in 0..c_len {
+                unsafe { dst_ptr.write(d + dc, op(sf[dc], pf[dc])); }
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct SyncMutPtrF64(*mut f64);
+unsafe impl Send for SyncMutPtrF64 {}
+unsafe impl Sync for SyncMutPtrF64 {}
+
+impl SyncMutPtrF64 {
+    #[inline(always)]
+    unsafe fn write(self, idx: usize, val: f64) {
+        *self.0.add(idx) = val;
+    }
+}
+
+/// Separable O(W*H) van Herk morphological erosion/dilation (zero-transpose strip-vertical pass).
+#[allow(clippy::too_many_arguments)]
+fn morph_1d_with_scratch(
+    src: &[f64],
+    dst: &mut [f64],
+    tmp: &mut [f64],
+    rows: usize,
+    cols: usize,
+    r: usize,
+    is_min: bool,
+) {
     // Horizontal pass (parallel over rows)
     tmp.par_chunks_mut(cols)
         .enumerate()
@@ -844,96 +1237,91 @@ fn morph_1d(src: &[f64], dst: &mut [f64], rows: usize, cols: usize, r: usize, is
             },
         );
 
-    // Transpose tmp (rows x cols) -> tmp_t (cols x rows), run vertical pass in parallel, write dst
-    let mut tmp_t = vec![0.0f64; rows * cols];
-    for row in 0..rows {
-        let base = row * cols;
-        for col in 0..cols {
-            tmp_t[col * rows + row] = tmp[base + col];
-        }
-    }
-
-    let mut dst_t = vec![0.0f64; rows * cols];
-    dst_t
-        .par_chunks_mut(rows)
-        .enumerate()
-        .for_each_init(
-            || (vec![0.0f64; rows], vec![0.0f64; rows]),
-            |(prefix, suffix), (col, dst_col)| {
-                let src_col = &tmp_t[col * rows..(col + 1) * rows];
-                sliding_1d_van_herk(src_col, dst_col, prefix, suffix, r, is_min);
-            },
-        );
-
-    for row in 0..rows {
-        let base = row * cols;
-        for col in 0..cols {
-            dst[base + col] = dst_t[col * rows + row];
-        }
-    }
+    // Vertical pass in parallel over disjoint 16-column strips (zero transposes!)
+    const STRIP: usize = 16;
+    let n_strips = cols.div_ceil(STRIP);
+    let dst_ptr = SyncMutPtrF64(dst.as_mut_ptr());
+    (0..n_strips).into_par_iter().for_each_init(
+        || (vec![[0.0f64; STRIP]; rows], vec![[0.0f64; STRIP]; rows]),
+        |(prefix, suffix), strip_idx| {
+            let c0 = strip_idx * STRIP;
+            let c_len = (cols - c0).min(STRIP);
+            sliding_vertical_strip(
+                tmp, dst_ptr, rows, cols, c0, c_len, r, is_min, prefix, suffix,
+            );
+        },
+    );
 }
 
-/// Fill NaN cells in a 2D raster by iterative 4/8-neighbor diffusion (fast & dependency-free).
+/// Fill NaN cells in a 2D raster by iterative 8-neighbor diffusion using a compact missing-cell
+/// worklist (bit-exact with full-grid passes, orders of magnitude faster on sparse holes).
 fn inpaint_grid(grid: &mut [f64], rows: usize, cols: usize, max_iters: usize) {
-    let mut valid: Vec<bool> = grid.iter().map(|v| v.is_finite()).collect();
-    let mut next_grid = grid.to_vec();
-    let mut next_valid = valid.clone();
+    let n = rows * cols;
+    let mut valid = vec![false; n];
+    let mut missing = Vec::new();
+    for (idx, &v) in grid.iter().enumerate() {
+        if v.is_finite() {
+            valid[idx] = true;
+        } else {
+            missing.push(idx);
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+
+    let mut next_missing = Vec::with_capacity(missing.len());
+    let mut filled_batch: Vec<(usize, f64)> = Vec::with_capacity(missing.len().min(4096));
 
     for _ in 0..max_iters {
-        let mut any_filled = false;
-        let mut any_missing = false;
-        for r in 0..rows {
-            for c in 0..cols {
-                let idx = r * cols + c;
-                if valid[idx] {
-                    continue;
-                }
-                any_missing = true;
-                let mut sum = 0.0;
-                let mut cnt = 0usize;
-                for dr in -1..=1isize {
-                    let nr = r as isize + dr;
-                    if nr < 0 || nr >= rows as isize {
-                        continue;
+        next_missing.clear();
+        filled_batch.clear();
+        for &idx in &missing {
+            let r = idx / cols;
+            let c = idx - r * cols;
+            let r0 = r.saturating_sub(1);
+            let r1 = (r + 1).min(rows - 1);
+            let c0 = c.saturating_sub(1);
+            let c1 = (c + 1).min(cols - 1);
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for nr in r0..=r1 {
+                let base = nr * cols;
+                for nc in c0..=c1 {
+                    let nidx = base + nc;
+                    if valid[nidx] {
+                        sum += grid[nidx];
+                        cnt += 1;
                     }
-                    for dc in -1..=1isize {
-                        if dr == 0 && dc == 0 {
-                            continue;
-                        }
-                        let nc = c as isize + dc;
-                        if nc < 0 || nc >= cols as isize {
-                            continue;
-                        }
-                        let nidx = (nr as usize) * cols + (nc as usize);
-                        if valid[nidx] {
-                            sum += grid[nidx];
-                            cnt += 1;
-                        }
-                    }
-                }
-                if cnt > 0 {
-                    next_grid[idx] = sum / (cnt as f64);
-                    next_valid[idx] = true;
-                    any_filled = true;
                 }
             }
+            if cnt > 0 {
+                filled_batch.push((idx, sum / (cnt as f64)));
+            } else {
+                next_missing.push(idx);
+            }
         }
-        grid.copy_from_slice(&next_grid);
-        valid.copy_from_slice(&next_valid);
-        if !any_missing || !any_filled {
+        if filled_batch.is_empty() {
             break;
+        }
+        for &(idx, val) in &filled_batch {
+            grid[idx] = val;
+            valid[idx] = true;
+        }
+        std::mem::swap(&mut missing, &mut next_missing);
+        if missing.is_empty() {
+            return;
         }
     }
 
     let fallback = grid.iter().copied().find(|v| v.is_finite()).unwrap_or(0.0);
-    for v in grid.iter_mut() {
-        if !v.is_finite() {
-            *v = fallback;
-        }
+    for &idx in &missing {
+        grid[idx] = fallback;
     }
 }
 
 /// Pure-Rust Simple Morphological Filter (Pingel et al., 2013) + k=6 nearest-ground HAG (`hag_nn`).
+#[allow(clippy::too_many_arguments)]
 fn compute_smrf_hag(
     x: &[f64],
     y: &[f64],
@@ -941,6 +1329,7 @@ fn compute_smrf_hag(
     elm_low: &[f32],
     params: &FeatureParams,
     fallback_hag: &[f32],
+    spatial_order: &[u32],
     core_n: usize,
 ) -> Vec<f32> {
     let n = x.len();
@@ -976,26 +1365,28 @@ fn compute_smrf_hag(
     inpaint_grid(&mut filled, rows, cols, rows.max(cols).min(64));
 
     let max_r = (params.smrf_window / cell).round().max(1.0) as usize;
+    let grid_len = rows * cols;
     let mut z_curr = filled.clone();
-    let mut eroded = vec![0.0f64; rows * cols];
-    let mut opened = vec![0.0f64; rows * cols];
-    let mut is_obj = vec![false; rows * cols];
+    let mut eroded = vec![0.0f64; grid_len];
+    let mut opened = vec![0.0f64; grid_len];
+    let mut morph_tmp = vec![0.0f64; grid_len];
+    let mut is_obj = vec![false; grid_len];
 
     for r in 1..=max_r {
-        morph_1d(&z_curr, &mut eroded, rows, cols, r, true);
-        morph_1d(&eroded, &mut opened, rows, cols, r, false);
+        morph_1d_with_scratch(&z_curr, &mut eroded, &mut morph_tmp, rows, cols, r, true);
+        morph_1d_with_scratch(&eroded, &mut opened, &mut morph_tmp, rows, cols, r, false);
         let tol = params.smrf_slope * (r as f64) * cell;
-        for idx in 0..(rows * cols) {
+        for idx in 0..grid_len {
             if filled[idx] - opened[idx] > tol {
                 is_obj[idx] = true;
             }
         }
-        z_curr.copy_from_slice(&opened);
+        std::mem::swap(&mut z_curr, &mut opened);
     }
 
-    let mut ground_grid = vec![f64::NAN; rows * cols];
+    let mut ground_grid = vec![f64::NAN; grid_len];
     let mut any_ground_cell = false;
-    for idx in 0..(rows * cols) {
+    for idx in 0..grid_len {
         if !is_obj[idx] && z_min[idx].is_finite() {
             ground_grid[idx] = z_min[idx];
             any_ground_cell = true;
@@ -1006,35 +1397,44 @@ fn compute_smrf_hag(
     }
     inpaint_grid(&mut ground_grid, rows, cols, rows.max(cols).min(128));
 
-    let mut slope_grid = vec![0.0f64; rows * cols];
+    let mut slope_grid = vec![0.0f64; grid_len];
     for r in 0..rows {
         let rm = r.saturating_sub(1);
         let rp = (r + 1).min(rows - 1);
+        let inv_dy = 1.0 / (((rp - rm).max(1) as f64) * cell);
         for c in 0..cols {
             let cm = c.saturating_sub(1);
             let cp = (c + 1).min(cols - 1);
             let dzdx = (ground_grid[r * cols + cp] - ground_grid[r * cols + cm])
                 / (((cp - cm).max(1) as f64) * cell);
-            let dzdy = (ground_grid[rp * cols + c] - ground_grid[rm * cols + c])
-                / (((rp - rm).max(1) as f64) * cell);
+            let dzdy = (ground_grid[rp * cols + c] - ground_grid[rm * cols + c]) * inv_dy;
             slope_grid[r * cols + c] = (dzdx * dzdx + dzdy * dzdy).sqrt();
         }
     }
 
-    let mut ground_xy: Vec<[f32; 2]> = Vec::new();
-    let mut ground_z: Vec<f32> = Vec::new();
-    for i in 0..n {
-        if elm_low[i] > 0.5 {
-            continue;
-        }
-        let c = ((x[i] * inv_cell).floor() as usize).min(cols - 1);
-        let r = ((y[i] * inv_cell).floor() as usize).min(rows - 1);
-        let idx = r * cols + c;
-        let dz = (z[i] - ground_grid[idx]).abs();
-        let thr = params.smrf_threshold + params.smrf_scalar * slope_grid[idx];
-        if dz <= thr {
+    // Collect ground points in spatial order (5m grid order) and track non-ground core points.
+    // Every ground point has exact nearest-ground distance 0 -> rough_hag == 0.0, so we skip
+    // querying `g_tree` for ground points (typically 40-70% of all points!).
+    let mut ground_xy: Vec<[f32; 2]> = Vec::with_capacity(n / 2);
+    let mut ground_z: Vec<f32> = Vec::with_capacity(n / 2);
+    let mut non_ground_core: Vec<u32> = Vec::with_capacity(core_n / 2);
+    for &idx_u32 in spatial_order {
+        let i = idx_u32 as usize;
+        let is_ground = if elm_low[i] > 0.5 {
+            false
+        } else {
+            let c = ((x[i] * inv_cell).floor() as usize).min(cols - 1);
+            let r = ((y[i] * inv_cell).floor() as usize).min(rows - 1);
+            let gidx = r * cols + c;
+            let dz = (z[i] - ground_grid[gidx]).abs();
+            let thr = params.smrf_threshold + params.smrf_scalar * slope_grid[gidx];
+            dz <= thr
+        };
+        if is_ground {
             ground_xy.push([x[i] as f32, y[i] as f32]);
             ground_z.push(z[i] as f32);
+        } else if i < core_n {
+            non_ground_core.push(idx_u32);
         }
     }
 
@@ -1048,91 +1448,101 @@ fn compute_smrf_hag(
             .collect();
     }
 
-    let k_g = NonZero::new(ground_xy.len().min(6)).unwrap();
-    let g_tree: ImmutableKdTree<f32, 2> =
-        ImmutableKdTree::new_from_slice(&ground_xy).expect("failed to build 2D ground k-d tree");
+    let mut out = vec![0.0f32; core_n];
+    if non_ground_core.is_empty() {
+        return out;
+    }
 
-    (0..core_n)
-        .into_par_iter()
-        .map(|i| {
+    let k_g = NonZero::new(ground_xy.len().min(6)).unwrap();
+    let g_tree: KdTree2D =
+        KdTree2D::new_from_slice(&ground_xy).expect("failed to build 2D ground k-d tree");
+
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+
+    // Query only non-ground core points (already in 5m spatial order!)
+    non_ground_core.par_iter().for_each_init(
+        || g_tree.create_scratch::<SquaredEuclidean<f32>>(),
+        |scratch, &idx_u32| {
+            let i = idx_u32 as usize;
             let nbrs = g_tree
                 .query(&[x[i] as f32, y[i] as f32])
                 .nearest_n::<SquaredEuclidean<f32>>(k_g)
+                .unsorted()
+                .with_scratch(scratch)
                 .execute();
             let mut w_sum = 0.0f64;
             let mut wz_sum = 0.0f64;
+            let mut val = None;
             for nb in &nbrs {
                 let gz = ground_z[nb.item as usize] as f64;
                 let d2 = nb.distance as f64;
                 if d2 <= 1e-10 {
-                    return (z[i] - gz) as f32;
+                    val = Some((z[i] - gz) as f32);
+                    break;
                 }
                 let w = 1.0 / d2.sqrt();
                 w_sum += w;
                 wz_sum += w * gz;
             }
-            (z[i] - (wz_sum / w_sum)) as f32
-        })
-        .collect()
+            let hag = val.unwrap_or_else(|| (z[i] - (wz_sum / w_sum)) as f32);
+            // SAFETY: `non_ground_core` contains unique indices in `0..core_n`.
+            unsafe {
+                out_ptr.write(i, hag);
+            }
+        },
+    );
+    out
 }
 
-/// Zero-allocation exact radius neighbor counts (`r=1.0m` and `r=4.0m`) using a flat CSR 3D voxel
-/// grid of cell size 4.0m, processed in parallel per voxel so all points in a voxel share the
-/// exact same L1-hot neighbor slices.
-fn compute_radius_counts(
-    pts: &[[f32; 3]],
-    core_n: usize,
-    tree_fallback: &ImmutableKdTree<f32, 3>,
-) -> (Vec<f32>, Vec<f32>) {
-    let n = pts.len();
-    let max_coord = pts
+/// Wrapper for disjoint parallel scatter into pre-allocated output slices when indices are a
+/// known bijection (every `orig < core_n` is written by exactly one task).
+#[derive(Copy, Clone)]
+struct SyncMutPtr(*mut f32);
+unsafe impl Send for SyncMutPtr {}
+unsafe impl Sync for SyncMutPtr {}
+
+impl SyncMutPtr {
+    #[inline(always)]
+    unsafe fn write(self, idx: usize, val: f32) {
+        *self.0.add(idx) = val;
+    }
+}
+
+/// Reusable 4 m 3D CSR voxel grid (SoA + AoS) shared between spatially-ordered k-NN and radius counts.
+struct VoxelGrid4m {
+    order: Vec<u32>,
+    sorted_pts: Vec<[f32; 3]>,
+    sx: Vec<f32>,
+    sy: Vec<f32>,
+    sz: Vec<f32>,
+    voxels: Vec<(u64, u32, u32)>,
+    vmap: VoxelMap,
+}
+
+fn build_voxel_grid_4m(x: &[f64], y: &[f64], z: &[f64]) -> Option<VoxelGrid4m> {
+    let n = x.len();
+    let max_coord = x
         .iter()
-        .fold(0.0f32, |acc, p| acc.max(p[0]).max(p[1]).max(p[2])) as f64;
-
-    let cell = 4.0f32;
+        .chain(y.iter())
+        .chain(z.iter())
+        .copied()
+        .fold(0.0f64, f64::max);
     let inv_cell = 0.25f32;
-
     if max_coord * (inv_cell as f64) >= MAX_PACKED_COORD {
-        let mut r1 = vec![0.0f32; core_n];
-        let mut r4 = vec![0.0f32; core_n];
-        let pairs: Vec<(f32, f32)> = (0..core_n)
-            .into_par_iter()
-            .map(|i| {
-                let q = pts[i];
-                let c1 = (tree_fallback
-                    .query(&q)
-                    .within::<SquaredEuclidean<f32>>(1.0)
-                    .unsorted()
-                    .execute()
-                    .len() as f32
-                    - 1.0)
-                    .max(0.0);
-                let c4 = (tree_fallback
-                    .query(&q)
-                    .within::<SquaredEuclidean<f32>>(16.0)
-                    .unsorted()
-                    .execute()
-                    .len() as f32
-                    - 1.0)
-                    .max(0.0);
-                (c1, c4)
-            })
-            .collect();
-        for (i, (c1, c4)) in pairs.into_iter().enumerate() {
-            r1[i] = c1;
-            r4[i] = c4;
-        }
-        return (r1, r4);
+        return None;
     }
 
-    let _ = cell;
+    // Compute voxel keys from the exact f32 coordinates used in distance checks so 4 m voxel
+    // boundaries match f32 squared distances without f64->f32 rounding edge cases.
     let mut pairs: Vec<(u64, u32)> = (0..n)
         .into_par_iter()
         .map(|i| {
-            let p = pts[i];
-            let gx = (p[0] * inv_cell).floor().max(0.0) as u64;
-            let gy = (p[1] * inv_cell).floor().max(0.0) as u64;
-            let gz = (p[2] * inv_cell).floor().max(0.0) as u64;
+            let px = x[i] as f32;
+            let py = y[i] as f32;
+            let pz = z[i] as f32;
+            let gx = (px * inv_cell).floor().max(0.0) as u64;
+            let gy = (py * inv_cell).floor().max(0.0) as u64;
+            let gz = (pz * inv_cell).floor().max(0.0) as u64;
             (pack_3d(gx, gy, gz), i as u32)
         })
         .collect();
@@ -1140,12 +1550,22 @@ fn compute_radius_counts(
 
     let mut order = Vec::with_capacity(n);
     let mut sorted_pts = Vec::with_capacity(n);
+    let mut sx = Vec::with_capacity(n);
+    let mut sy = Vec::with_capacity(n);
+    let mut sz = Vec::with_capacity(n);
     let mut voxels: Vec<(u64, u32, u32)> = Vec::with_capacity(n / 16 + 1);
     let mut start = 0u32;
     for i in 0..n {
         let orig = pairs[i].1;
+        let oi = orig as usize;
+        let px = x[oi] as f32;
+        let py = y[oi] as f32;
+        let pz = z[oi] as f32;
         order.push(orig);
-        sorted_pts.push(pts[orig as usize]);
+        sorted_pts.push([px, py, pz]);
+        sx.push(px);
+        sy.push(py);
+        sz.push(pz);
         if i + 1 == n || pairs[i + 1].0 != pairs[i].0 {
             voxels.push((pairs[i].0, start, (i + 1) as u32));
             start = (i + 1) as u32;
@@ -1157,109 +1577,413 @@ fn compute_radius_counts(
         vmap.insert(key, vi as u32);
     }
 
-    // Compute counts in parallel per voxel into sorted-order buffers, then scatter to core_n
-    let voxel_results: Vec<Vec<(u32, f32, f32)>> = voxels
-        .par_iter()
-        .map(|&(key, s, e)| {
-            let s = s as usize;
-            let e = e as usize;
-            let mut has_core = false;
-            for &orig in &order[s..e] {
-                if (orig as usize) < core_n {
-                    has_core = true;
-                    break;
-                }
-            }
-            if !has_core {
-                return Vec::new();
-            }
+    Some(VoxelGrid4m {
+        order,
+        sorted_pts,
+        sx,
+        sy,
+        sz,
+        voxels,
+        vmap,
+    })
+}
 
-            let (gx, gy, gz) = unpack_3d(key);
-            let mut nb_slices: [(usize, usize); 27] = [(0, 0); 27];
-            let mut n_nb = 0usize;
-            for ox in -1..=1i64 {
-                let nx = gx as i64 + ox;
-                if nx < 0 {
-                    continue;
+/// 27 neighbor voxel offsets ordered from closest to farthest (center, 6 faces, 12 edges, 8 corners)
+/// so the running top-32 distance threshold tightens as early as possible.
+const NB27_OFFSETS: [(i64, i64, i64); 27] = [
+    (0, 0, 0),
+    (-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1),
+    (-1, -1, 0), (-1, 1, 0), (1, -1, 0), (1, 1, 0),
+    (-1, 0, -1), (-1, 0, 1), (1, 0, -1), (1, 0, 1),
+    (0, -1, -1), (0, -1, 1), (0, 1, -1), (0, 1, 1),
+    (-1, -1, -1), (-1, -1, 1), (-1, 1, -1), (-1, 1, 1),
+    (1, -1, -1), (1, -1, 1), (1, 1, -1), (1, 1, 1),
+];
+
+/// Pack `(d2 >= 0.0, sorted_idx)` into a single `u64` whose native unsigned integer ordering
+/// matches exact `f32` distance ordering (for non-negative finite IEEE-754 floats).
+#[inline(always)]
+fn pack_dist_idx(d2: f32, idx: u32) -> u64 {
+    ((d2.to_bits() as u64) << 32) | (idx as u64)
+}
+
+#[inline(always)]
+fn unpack_d2(packed: u64) -> f32 {
+    f32::from_bits((packed >> 32) as u32)
+}
+
+#[inline(always)]
+fn unpack_idx(packed: u64) -> usize {
+    (packed & 0xFFFF_FFFF) as usize
+}
+
+/// Compute k=10 and k=32 covariance descriptors from `u64`-packed `(d2, sorted_idx)` pairs.
+#[inline]
+fn cov_descriptors_10_and_32_soa(
+    sx_all: &[f32],
+    sy_all: &[f32],
+    sz_all: &[f32],
+    px: f32,
+    py: f32,
+    pz: f32,
+    cand: &[u64],
+) -> ([f32; 5], [f32; 5]) {
+    let k = cand.len();
+    if k < 3 {
+        return ([f32::NAN; 5], [f32::NAN; 5]);
+    }
+    let qx = px as f64;
+    let qy = py as f64;
+    let qz = pz as f64;
+
+    let k10 = k.min(10);
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut sz = 0.0;
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    let mut sxz = 0.0;
+    let mut syy = 0.0;
+    let mut syz = 0.0;
+    let mut szz = 0.0;
+
+    for &packed in &cand[..k10] {
+        let i = unpack_idx(packed);
+        let dx = sx_all[i] as f64 - qx;
+        let dy = sy_all[i] as f64 - qy;
+        let dz = sz_all[i] as f64 - qz;
+        sx += dx;
+        sy += dy;
+        sz += dz;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        sxz += dx * dz;
+        syy += dy * dy;
+        syz += dy * dz;
+        szz += dz * dz;
+    }
+
+    let inv10 = 1.0 / (k10 as f64);
+    let mx10 = sx * inv10;
+    let my10 = sy * inv10;
+    let mz10 = sz * inv10;
+    let c10 = cov_descriptors_from_cov(
+        (sxx * inv10 - mx10 * mx10).max(0.0),
+        sxy * inv10 - mx10 * my10,
+        sxz * inv10 - mx10 * mz10,
+        (syy * inv10 - my10 * my10).max(0.0),
+        syz * inv10 - my10 * mz10,
+        (szz * inv10 - mz10 * mz10).max(0.0),
+    );
+
+    if k <= 10 {
+        return (c10, c10);
+    }
+
+    for &packed in &cand[k10..k] {
+        let i = unpack_idx(packed);
+        let dx = sx_all[i] as f64 - qx;
+        let dy = sy_all[i] as f64 - qy;
+        let dz = sz_all[i] as f64 - qz;
+        sx += dx;
+        sy += dy;
+        sz += dz;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        sxz += dx * dz;
+        syy += dy * dy;
+        syz += dy * dz;
+        szz += dz * dz;
+    }
+
+    let inv_k = 1.0 / (k as f64);
+    let mx = sx * inv_k;
+    let my = sy * inv_k;
+    let mz = sz * inv_k;
+    let c32 = cov_descriptors_from_cov(
+        (sxx * inv_k - mx * mx).max(0.0),
+        sxy * inv_k - mx * my,
+        sxz * inv_k - mx * mz,
+        (syy * inv_k - my * my).max(0.0),
+        syz * inv_k - my * mz,
+        (szz * inv_k - mz * mz).max(0.0),
+    );
+
+    (c10, c32)
+}
+
+/// Fused exact radius (`r=1m`, `r=4m`) + exact k=32 nearest-neighbor distances & covariance
+/// descriptors using the 4 m 3D CSR voxel grid.
+///
+/// Uses branchless SIMD squared-distance scans per neighbor voxel and native `u64` integer
+/// quickselect (`(d2.to_bits() << 32) | idx`) so any point with `>= 32` neighbors strictly
+/// within `r < 4.0 m` (`d2 <= 15.99`) completes without touching the k-d tree.
+fn compute_fused_voxel_knn_and_radius(
+    grid: &VoxelGrid4m,
+    core_n: usize,
+    out_ptrs: &[SyncMutPtr; 16],
+    r1_ptr: SyncMutPtr,
+    r4_ptr: SyncMutPtr,
+) -> Vec<u32> {
+    const SAFE_R4_SQ: f32 = 15.99;
+    let sx = &grid.sx;
+    let sy = &grid.sy;
+    let sz = &grid.sz;
+    let order = &grid.order;
+    let voxels = &grid.voxels;
+    let vmap = &grid.vmap;
+    let can_fast_k32 = grid.order.len() >= 32;
+
+    let sparse_chunks: Vec<Vec<u32>> = voxels
+        .par_iter()
+        .map_init(
+            || (Vec::<u64>::with_capacity(128), Vec::<f32>::with_capacity(128)),
+            |(cand, d2_buf), &(key, s, e)| {
+                let s = s as usize;
+                let e = e as usize;
+                let mut has_core = false;
+                for &orig in &order[s..e] {
+                    if (orig as usize) < core_n {
+                        has_core = true;
+                        break;
+                    }
                 }
-                for oy in -1..=1i64 {
+                if !has_core {
+                    return Vec::new();
+                }
+
+                let (gx, gy, gz) = unpack_3d(key);
+                let mut nb_slices: [(usize, usize, f32, f32, f32); 27] =
+                    [(0, 0, 0.0, 0.0, 0.0); 27];
+                let mut n_nb = 0usize;
+                for &(ox, oy, oz) in &NB27_OFFSETS {
+                    let nx = gx as i64 + ox;
                     let ny = gy as i64 + oy;
-                    if ny < 0 {
+                    let nz = gz as i64 + oz;
+                    if nx < 0 || ny < 0 || nz < 0 {
                         continue;
                     }
-                    for oz in -1..=1i64 {
-                        let nz = gz as i64 + oz;
-                        if nz < 0 {
-                            continue;
-                        }
-                        if let Some(vj) = vmap.get(pack_3d(nx as u64, ny as u64, nz as u64)) {
-                            let (_, ns, ne) = voxels[vj as usize];
-                            nb_slices[n_nb] = (ns as usize, ne as usize);
-                            n_nb += 1;
-                        }
+                    if let Some(vj) = vmap.get(pack_3d(nx as u64, ny as u64, nz as u64)) {
+                        let (_, ns, ne) = voxels[vj as usize];
+                        nb_slices[n_nb] = (
+                            ns as usize,
+                            ne as usize,
+                            (nx as f32) * 4.0,
+                            (ny as f32) * 4.0,
+                            (nz as f32) * 4.0,
+                        );
+                        n_nb += 1;
                     }
                 }
-            }
 
-            let mut out = Vec::with_capacity(e - s);
-            for pos in s..e {
-                let orig = order[pos];
-                if (orig as usize) >= core_n {
-                    continue;
-                }
-                let p = sorted_pts[pos];
-                let px = p[0];
-                let py = p[1];
-                let pz = p[2];
-                let mut c1 = 0u32;
-                let mut c4 = 0u32;
-                for &(ns, ne) in &nb_slices[..n_nb] {
-                    for q in &sorted_pts[ns..ne] {
-                        let dx = px - q[0];
-                        let dy = py - q[1];
-                        let dz = pz - q[2];
-                        let d2 = dx * dx + dy * dy + dz * dz;
-                        if d2 <= 16.0 {
-                            c4 += 1;
-                            if d2 <= 1.0 {
-                                c1 += 1;
+                let mut sparse_local = Vec::new();
+
+                for pos in s..e {
+                    let orig = order[pos] as usize;
+                    if orig >= core_n {
+                        continue;
+                    }
+                    let px = sx[pos];
+                    let py = sy[pos];
+                    let pz = sz[pos];
+                    let mut c1 = 0u32;
+                    let mut c4 = 0u32;
+                    let mut k32_max = SAFE_R4_SQ;
+                    cand.clear();
+
+                    for &(ns, ne, bx0, by0, bz0) in &nb_slices[..n_nb] {
+                        let cdx = (bx0 - px).max(0.0).max(px - (bx0 + 4.0));
+                        let cdy = (by0 - py).max(0.0).max(py - (by0 + 4.0));
+                        let cdz = (bz0 - pz).max(0.0).max(pz - (bz0 + 4.0));
+                        let box_d2 = cdx * cdx + cdy * cdy + cdz * cdz;
+                        if box_d2 > 16.0 {
+                            continue;
+                        }
+                        let xs = &sx[ns..ne];
+                        let ys = &sy[ns..ne];
+                        let zs = &sz[ns..ne];
+                        let len = xs.len();
+
+                        if !can_fast_k32 || box_d2 > k32_max {
+                            // Voxel cannot improve top-32; run branchless SIMD count-only loop
+                            if box_d2 > 1.0 {
+                                for k in 0..len {
+                                    let dx = px - xs[k];
+                                    let dy = py - ys[k];
+                                    let dz = pz - zs[k];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    c4 += u32::from(d2 <= 16.0);
+                                }
+                            } else {
+                                for k in 0..len {
+                                    let dx = px - xs[k];
+                                    let dy = py - ys[k];
+                                    let dz = pz - zs[k];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    c4 += u32::from(d2 <= 16.0);
+                                    c1 += u32::from(d2 <= 1.0);
+                                }
+                            }
+                        } else {
+                            // Pass A: branchless SIMD distances + counts
+                            d2_buf.resize(len, 0.0);
+                            let mut any_cand = 0u32;
+                            if box_d2 > 1.0 {
+                                for k in 0..len {
+                                    let dx = px - xs[k];
+                                    let dy = py - ys[k];
+                                    let dz = pz - zs[k];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    d2_buf[k] = d2;
+                                    c4 += u32::from(d2 <= 16.0);
+                                    any_cand |= u32::from(d2 <= k32_max);
+                                }
+                            } else {
+                                for k in 0..len {
+                                    let dx = px - xs[k];
+                                    let dy = py - ys[k];
+                                    let dz = pz - zs[k];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    d2_buf[k] = d2;
+                                    c4 += u32::from(d2 <= 16.0);
+                                    c1 += u32::from(d2 <= 1.0);
+                                    any_cand |= u32::from(d2 <= k32_max);
+                                }
+                            }
+                            // Pass B: collect top-32 candidates only if this voxel had any hit
+                            if any_cand != 0 {
+                                for k in 0..len {
+                                    let d2 = d2_buf[k];
+                                    if d2 <= k32_max {
+                                        cand.push(pack_dist_idx(d2, (ns + k) as u32));
+                                    }
+                                }
+                                if cand.len() >= 64 {
+                                    cand.select_nth_unstable(31);
+                                    cand.truncate(32);
+                                    k32_max = unpack_d2(cand[31]);
+                                }
                             }
                         }
                     }
+
+                    // SAFETY: `order` is a bijection on `0..n`, so every `orig < core_n` is written once.
+                    unsafe {
+                        r1_ptr.write(orig, c1.saturating_sub(1) as f32);
+                        r4_ptr.write(orig, c4.saturating_sub(1) as f32);
+                    }
+
+                    if can_fast_k32 && cand.len() >= 32 {
+                        // Native u64 integer quickselect for exact k=32, 16, 10, 6, 2
+                        if cand.len() > 32 {
+                            cand.select_nth_unstable(31);
+                            cand.truncate(32);
+                        }
+                        let d31 = unpack_d2(cand.iter().copied().max().unwrap()).sqrt();
+                        cand[..32].select_nth_unstable(15);
+                        let d15 = unpack_d2(cand[15]).sqrt();
+                        // Self-point has d2 == 0.0 (sqrt == 0.0), so summing 0..16 equals summing 1..16
+                        let mut sum15 = 0.0f32;
+                        for &packed in &cand[..16] {
+                            sum15 += unpack_d2(packed).sqrt();
+                        }
+                        let d_mean = sum15 * (1.0 / 15.0);
+
+                        cand[..16].select_nth_unstable(9);
+                        cand[..10].select_nth_unstable(5);
+                        let d5 = unpack_d2(cand[5]).sqrt();
+                        cand[..5].select_nth_unstable(1);
+                        let d1 = unpack_d2(cand[1]).sqrt();
+                        let d_ratio = d31 / (d5 + EPS);
+
+                        let (c10, c32) =
+                            cov_descriptors_10_and_32_soa(sx, sy, sz, px, py, pz, &cand[..32]);
+
+                        unsafe {
+                            out_ptrs[0].write(orig, d1);
+                            out_ptrs[1].write(orig, d5);
+                            out_ptrs[2].write(orig, d15);
+                            out_ptrs[3].write(orig, d31);
+                            out_ptrs[4].write(orig, d_ratio);
+                            out_ptrs[5].write(orig, d_mean);
+                            out_ptrs[6].write(orig, c10[0]);
+                            out_ptrs[7].write(orig, c10[1]);
+                            out_ptrs[8].write(orig, c10[2]);
+                            out_ptrs[9].write(orig, c10[3]);
+                            out_ptrs[10].write(orig, c10[4]);
+                            out_ptrs[11].write(orig, c32[0]);
+                            out_ptrs[12].write(orig, c32[1]);
+                            out_ptrs[13].write(orig, c32[2]);
+                            out_ptrs[14].write(orig, c32[3]);
+                            out_ptrs[15].write(orig, c32[4]);
+                        }
+                    } else {
+                        sparse_local.push(pos as u32);
+                    }
                 }
-                out.push((
-                    orig,
-                    c1.saturating_sub(1) as f32,
-                    c4.saturating_sub(1) as f32,
-                ));
-            }
-            out
-        })
+                sparse_local
+            },
+        )
         .collect();
 
-    let mut n_r1 = vec![0.0f32; core_n];
-    let mut n_r4 = vec![0.0f32; core_n];
-    for chunk in voxel_results {
-        for (orig, c1, c4) in chunk {
-            let i = orig as usize;
-            n_r1[i] = c1;
-            n_r4[i] = c4;
-        }
+    let total_sparse: usize = sparse_chunks.iter().map(Vec::len).sum();
+    let mut sparse_positions = Vec::with_capacity(total_sparse);
+    for chunk in sparse_chunks {
+        sparse_positions.extend_from_slice(&chunk);
     }
-    (n_r1, n_r4)
+    sparse_positions
+}
+
+fn compute_radius_counts_fallback(
+    pts: &[[f32; 3]],
+    core_n: usize,
+    tree_fallback: &KdTree3D,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut r1 = vec![0.0f32; core_n];
+    let mut r4 = vec![0.0f32; core_n];
+    let pairs: Vec<(f32, f32)> = (0..core_n)
+        .into_par_iter()
+        .map(|i| {
+            let q = pts[i];
+            let c1 = (tree_fallback
+                .query(&q)
+                .within::<SquaredEuclidean<f32>>(1.0)
+                .unsorted()
+                .execute()
+                .len() as f32
+                - 1.0)
+                .max(0.0);
+            let c4 = (tree_fallback
+                .query(&q)
+                .within::<SquaredEuclidean<f32>>(16.0)
+                .unsorted()
+                .execute()
+                .len() as f32
+                - 1.0)
+                .max(0.0);
+            (c1, c4)
+        })
+        .collect();
+    for (i, (c1, c4)) in pairs.into_iter().enumerate() {
+        r1[i] = c1;
+        r4[i] = c4;
+    }
+    (r1, r4)
 }
 
 /// 3D distance to nearest point from a different `PointSourceId` inside 2D overlap,
 /// computed with a 1 m 2D CSR grid + coarse 5 m O(1) non-overlap skip + exact expanding-ring
 /// early termination (stays fast even on dense 50+ pts/m² multi-swath overlap).
 fn compute_cross_swath_d3d(
-    pts: &[[f32; 3]],
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
     psid: &[i32],
     core_n: usize,
     overlap_2d_radius: f32,
     max_dist: f32,
 ) -> Vec<f32> {
-    let n = pts.len();
+    let n = x.len();
     let mut out = vec![f32::NAN; core_n];
     if n < 2 || core_n == 0 {
         return out;
@@ -1276,28 +2000,31 @@ fn compute_cross_swath_d3d(
     let max_d_sq = max_dist * max_dist;
     let max_ring_d3 = (max_dist / cell).ceil() as i64;
 
-    let max_xy = pts
+    let max_xy = x
         .iter()
-        .fold(0.0f32, |acc, p| acc.max(p[0]).max(p[1])) as f64;
+        .chain(y.iter())
+        .copied()
+        .fold(0.0f64, f64::max);
     if max_xy * (inv_cell as f64) >= 1_000_000_000.0 {
-        return compute_cross_swath_d3d_kdtree(pts, psid, core_n, overlap_2d_radius, max_dist);
+        let pts: Vec<[f32; 3]> = (0..n)
+            .map(|i| [x[i] as f32, y[i] as f32, z[i] as f32])
+            .collect();
+        return compute_cross_swath_d3d_kdtree(&pts, psid, core_n, overlap_2d_radius, max_dist);
     }
 
     // Build flat sorted CSR 1 m 2D cell grid
+    let inv_cell64 = inv_cell as f64;
     let mut pairs: Vec<(u64, u32)> = (0..n)
         .into_par_iter()
         .map(|i| {
-            let p = pts[i];
-            let gx = (p[0] * inv_cell).floor().max(0.0) as u64;
-            let gy = (p[1] * inv_cell).floor().max(0.0) as u64;
+            let gx = (x[i] * inv_cell64).floor().max(0.0) as u64;
+            let gy = (y[i] * inv_cell64).floor().max(0.0) as u64;
             ((gx << 32) | (gy & 0xFFFF_FFFF), i as u32)
         })
         .collect();
     pairs.par_sort_unstable_by_key(|&(k, _)| k);
 
     let mut order = Vec::with_capacity(n);
-    let mut sorted_pts = Vec::with_capacity(n);
-    let mut sorted_psid = Vec::with_capacity(n);
     // (key, start, end, uniform_swath or i32::MIN if mixed)
     let mut cells: Vec<(u64, u32, u32, i32)> = Vec::with_capacity(n / 8 + 1);
 
@@ -1310,8 +2037,6 @@ fn compute_cross_swath_d3d(
             cur_swath = i32::MIN;
         }
         order.push(orig);
-        sorted_pts.push(pts[orig as usize]);
-        sorted_psid.push(s);
         if i + 1 == n || pairs[i + 1].0 != pairs[i].0 {
             cells.push((pairs[i].0, start, (i + 1) as u32, cur_swath));
             start = (i + 1) as u32;
@@ -1321,217 +2046,296 @@ fn compute_cross_swath_d3d(
         }
     }
 
+    // Gather sorted coordinates & psid in parallel
+    let mut sorted_pts = vec![[0.0f32; 3]; n];
+    let mut sorted_psid = vec![0i32; n];
+    sorted_pts
+        .par_iter_mut()
+        .zip(sorted_psid.par_iter_mut())
+        .zip(order.par_iter())
+        .for_each(|((pt, sp), &orig)| {
+            let oi = orig as usize;
+            *pt = [x[oi] as f32, y[oi] as f32, z[oi] as f32];
+            *sp = psid[oi];
+        });
+
     let mut cmap = VoxelMap::new(cells.len());
     // Coarse cell grid (size >= overlap_2d_radius) for O(1) non-overlap interior short-circuit
     let coarse_ratio = (overlap_2d_radius / cell).ceil().max(1.0) as u64;
-    let mut coarse_swath: HashMap<u64, i32> = HashMap::with_capacity(cells.len() / 16 + 16);
+    let mut coarse_swath = VoxelMap::new(cells.len());
     for (ci, &(key, _, _, sw)) in cells.iter().enumerate() {
         cmap.insert(key, ci as u32);
         let cx = (key >> 32) / coarse_ratio;
         let cy = (key & 0xFFFF_FFFF) / coarse_ratio;
         let ckey = (cx << 32) | cy;
-        coarse_swath
-            .entry(ckey)
-            .and_modify(|e| {
-                if *e != sw {
-                    *e = i32::MIN;
-                }
-            })
-            .or_insert(sw);
+        coarse_swath.insert_or_mark_mixed(ckey, sw);
     }
 
-    let cell_results: Vec<Vec<(u32, f32)>> = cells
-        .par_iter()
-        .map(|&(key, s, e, cell_swath)| {
-            let s = s as usize;
-            let e = e as usize;
-            let mut has_core = false;
-            for &orig in &order[s..e] {
-                if (orig as usize) < core_n {
-                    has_core = true;
-                    break;
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+
+    cells.par_iter().for_each(|&(key, s, e, cell_swath)| {
+        let s = s as usize;
+        let e = e as usize;
+        let mut has_core = false;
+        for &orig in &order[s..e] {
+            if (orig as usize) < core_n {
+                has_core = true;
+                break;
+            }
+        }
+        if !has_core {
+            return;
+        }
+
+        let gx = (key >> 32) as i64;
+        let gy = (key & 0xFFFF_FFFF) as i64;
+
+        // O(1) short-circuit for non-overlap interior regions using coarse 5m swath map
+        if cell_swath != i32::MIN {
+            let cx = gx / (coarse_ratio as i64);
+            let cy = gy / (coarse_ratio as i64);
+            let mut all_same = true;
+            'coarse: for ox in -1..=1i64 {
+                let nx = cx + ox;
+                if nx < 0 {
+                    continue;
+                }
+                for oy in -1..=1i64 {
+                    let ny = cy + oy;
+                    if ny < 0 {
+                        continue;
+                    }
+                    let ckey = ((nx as u64) << 32) | (ny as u64);
+                    if let Some(sw_u32) = coarse_swath.get(ckey) {
+                        if (sw_u32 as i32) != cell_swath {
+                            all_same = false;
+                            break 'coarse;
+                        }
+                    }
                 }
             }
-            if !has_core {
-                return Vec::new();
+            if all_same {
+                return;
+            }
+        }
+
+        // Pre-cache ring-1 (8 surrounding 1m cells) ONCE per cell instead of per point
+        let mut ring1_cells: [(usize, usize, i32, f32, f32); 8] = [(0, 0, 0, 0.0, 0.0); 8];
+        let mut n_ring1 = 0usize;
+        for &(ox, oy) in &[
+            (-1i64, -1i64), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1),
+        ] {
+            let nx = gx + ox;
+            let ny = gy + oy;
+            if nx < 0 || ny < 0 {
+                continue;
+            }
+            let nkey = ((nx as u64) << 32) | (ny as u64);
+            if let Some(cj) = cmap.get(nkey) {
+                let (_, ns, ne, sw) = cells[cj as usize];
+                ring1_cells[n_ring1] = (
+                    ns as usize,
+                    ne as usize,
+                    sw,
+                    (nx as f32) * cell,
+                    (ny as f32) * cell,
+                );
+                n_ring1 += 1;
+            }
+        }
+
+        let cell_x0 = (gx as f32) * cell;
+        let cell_x1 = cell_x0 + cell;
+        let cell_y0 = (gy as f32) * cell;
+        let cell_y1 = cell_y0 + cell;
+
+        for pos in s..e {
+            let orig = order[pos] as usize;
+            if orig >= core_n {
+                continue;
+            }
+            let p = sorted_pts[pos];
+            let px = p[0];
+            let py = p[1];
+            let pz = p[2];
+            let my_s = sorted_psid[pos];
+
+            let d_edge = (px - cell_x0)
+                .min(cell_x1 - px)
+                .min(py - cell_y0)
+                .min(cell_y1 - py)
+                .max(0.0);
+
+            let mut has_overlap = false;
+            let mut best_d3_sq = max_d_sq;
+
+            // Ring 0: own cell (only if mixed swath)
+            if cell_swath != my_s {
+                for idx in s..e {
+                    if sorted_psid[idx] == my_s {
+                        continue;
+                    }
+                    let q = sorted_pts[idx];
+                    let dx = px - q[0];
+                    let dy = py - q[1];
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= r2d_sq {
+                        has_overlap = true;
+                    }
+                    if d2 < best_d3_sq {
+                        let dz = pz - q[2];
+                        let d3 = d2 + dz * dz;
+                        if d3 < best_d3_sq {
+                            best_d3_sq = d3;
+                        }
+                    }
+                }
             }
 
-            let gx = (key >> 32) as i64;
-            let gy = (key & 0xFFFF_FFFF) as i64;
+            // Ring 1: pre-cached 8 immediate neighbor cells (resolves >90% of overlap points)
+            let min_r1_d2 = d_edge * d_edge;
+            if max_ring_d3 >= 1 && ((!has_overlap && min_r1_d2 <= r2d_sq) || (has_overlap && min_r1_d2 < best_d3_sq)) {
+                for &(ns, ne, sw, bx0, by0) in &ring1_cells[..n_ring1] {
+                    if sw == my_s {
+                        continue;
+                    }
+                    let cdx = (bx0 - px).max(0.0).max(px - (bx0 + cell));
+                    let cdy = (by0 - py).max(0.0).max(py - (by0 + cell));
+                    if cdx * cdx + cdy * cdy >= best_d3_sq {
+                        continue;
+                    }
+                    if sw != i32::MIN {
+                        for q in &sorted_pts[ns..ne] {
+                            let dx = px - q[0];
+                            let dy = py - q[1];
+                            let d2 = dx * dx + dy * dy;
+                            if d2 <= r2d_sq {
+                                has_overlap = true;
+                            }
+                            if d2 < best_d3_sq {
+                                let dz = pz - q[2];
+                                let d3 = d2 + dz * dz;
+                                if d3 < best_d3_sq {
+                                    best_d3_sq = d3;
+                                }
+                            }
+                        }
+                    } else {
+                        for idx in ns..ne {
+                            if sorted_psid[idx] == my_s {
+                                continue;
+                            }
+                            let q = sorted_pts[idx];
+                            let dx = px - q[0];
+                            let dy = py - q[1];
+                            let d2 = dx * dx + dy * dy;
+                            if d2 <= r2d_sq {
+                                has_overlap = true;
+                            }
+                            if d2 < best_d3_sq {
+                                let dz = pz - q[2];
+                                let d3 = d2 + dz * dz;
+                                if d3 < best_d3_sq {
+                                    best_d3_sq = d3;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
-            // O(1) short-circuit for non-overlap interior regions using coarse 5m swath map
-            if cell_swath != i32::MIN {
-                let cx = gx / (coarse_ratio as i64);
-                let cy = gy / (coarse_ratio as i64);
-                let mut all_same = true;
-                'coarse: for ox in -1..=1i64 {
-                    let nx = cx + ox;
+            // Rings 2..=max_ring_d3
+            for ring in 2..=max_ring_d3 {
+                let min_cur_d = ((ring - 1) as f32) * cell + d_edge;
+                let min_cur_d2 = min_cur_d * min_cur_d;
+                if !has_overlap && min_cur_d2 > r2d_sq {
+                    break;
+                }
+                if has_overlap && min_cur_d2 >= best_d3_sq {
+                    break;
+                }
+
+                for ox in -ring..=ring {
+                    let nx = gx + ox;
                     if nx < 0 {
                         continue;
                     }
-                    for oy in -1..=1i64 {
-                        let ny = cy + oy;
+                    let y_step = if ox.abs() == ring { 1 } else { 2 * ring };
+                    let mut oy = -ring;
+                    while oy <= ring {
+                        let ny = gy + oy;
+                        oy += y_step;
                         if ny < 0 {
                             continue;
                         }
-                        let ckey = ((nx as u64) << 32) | (ny as u64);
-                        if let Some(&sw) = coarse_swath.get(&ckey) {
-                            if sw != cell_swath {
-                                all_same = false;
-                                break 'coarse;
-                            }
-                        }
-                    }
-                }
-                if all_same {
-                    return Vec::new();
-                }
-            }
-
-            let cell_x0 = (gx as f32) * cell;
-            let cell_x1 = cell_x0 + cell;
-            let cell_y0 = (gy as f32) * cell;
-            let cell_y1 = cell_y0 + cell;
-
-            let mut res = Vec::with_capacity(e - s);
-            for pos in s..e {
-                let orig = order[pos];
-                if (orig as usize) >= core_n {
-                    continue;
-                }
-                let p = sorted_pts[pos];
-                let px = p[0];
-                let py = p[1];
-                let pz = p[2];
-                let my_s = sorted_psid[pos];
-
-                let d_edge = (px - cell_x0)
-                    .min(cell_x1 - px)
-                    .min(py - cell_y0)
-                    .min(cell_y1 - py)
-                    .max(0.0);
-
-                let mut has_overlap = false;
-                let mut best_d3_sq = max_d_sq;
-
-                for ring in 0..=max_ring_d3 {
-                    let min_cur_d = if ring == 0 {
-                        0.0
-                    } else {
-                        ((ring - 1) as f32) * cell + d_edge
-                    };
-                    let min_cur_d2 = min_cur_d * min_cur_d;
-                    if !has_overlap && min_cur_d2 > r2d_sq {
-                        break;
-                    }
-                    if has_overlap && min_cur_d2 >= best_d3_sq {
-                        break;
-                    }
-
-                    // Visit every cell on the Chebyshev perimeter max(|ox|, |oy|) == ring
-                    for ox in -ring..=ring {
-                        let nx = gx + ox;
-                        if nx < 0 {
+                        let nkey = ((nx as u64) << 32) | (ny as u64);
+                        let Some(cj) = cmap.get(nkey) else {
+                            continue;
+                        };
+                        let (_, ns, ne, sw) = cells[cj as usize];
+                        if sw == my_s {
                             continue;
                         }
-                        let y_step = if ox.abs() == ring { 1 } else { (2 * ring).max(1) };
-                        let mut oy = -ring;
-                        while oy <= ring {
-                            let ny = gy + oy;
-                            oy += y_step;
-                            if ny < 0 {
-                                continue;
-                            }
-                            let nkey = ((nx as u64) << 32) | (ny as u64);
-                            let Some(cj) = cmap.get(nkey) else {
-                                continue;
-                            };
-                            let (_, ns, ne, sw) = cells[cj as usize];
-                            if sw == my_s {
-                                continue;
-                            }
 
-                            if ring > 0 {
-                                let bx0 = (nx as f32) * cell;
-                                let bx1 = bx0 + cell;
-                                let by0 = (ny as f32) * cell;
-                                let by1 = by0 + cell;
-                                let cdx = if px < bx0 {
-                                    bx0 - px
-                                } else if px > bx1 {
-                                    px - bx1
-                                } else {
-                                    0.0
-                                };
-                                let cdy = if py < by0 {
-                                    by0 - py
-                                } else if py > by1 {
-                                    py - by1
-                                } else {
-                                    0.0
-                                };
-                                let cell_d2 = cdx * cdx + cdy * cdy;
-                                if cell_d2 >= best_d3_sq {
+                        let bx0 = (nx as f32) * cell;
+                        let by0 = (ny as f32) * cell;
+                        let cdx = (bx0 - px).max(0.0).max(px - (bx0 + cell));
+                        let cdy = (by0 - py).max(0.0).max(py - (by0 + cell));
+                        if cdx * cdx + cdy * cdy >= best_d3_sq {
+                            continue;
+                        }
+
+                        let ns = ns as usize;
+                        let ne = ne as usize;
+                        if sw != i32::MIN {
+                            for q in &sorted_pts[ns..ne] {
+                                let dx = px - q[0];
+                                let dy = py - q[1];
+                                let d2 = dx * dx + dy * dy;
+                                if d2 <= r2d_sq {
+                                    has_overlap = true;
+                                }
+                                if d2 < best_d3_sq {
+                                    let dz = pz - q[2];
+                                    let d3 = d2 + dz * dz;
+                                    if d3 < best_d3_sq {
+                                        best_d3_sq = d3;
+                                    }
+                                }
+                            }
+                        } else {
+                            for idx in ns..ne {
+                                if sorted_psid[idx] == my_s {
                                     continue;
                                 }
-                            }
-
-                            let ns = ns as usize;
-                            let ne = ne as usize;
-                            if sw != i32::MIN {
-                                for q in &sorted_pts[ns..ne] {
-                                    let dx = px - q[0];
-                                    let dy = py - q[1];
-                                    let d2 = dx * dx + dy * dy;
-                                    if d2 <= r2d_sq {
-                                        has_overlap = true;
-                                    }
-                                    if d2 < best_d3_sq {
-                                        let dz = pz - q[2];
-                                        let d3 = d2 + dz * dz;
-                                        if d3 < best_d3_sq {
-                                            best_d3_sq = d3;
-                                        }
-                                    }
+                                let q = sorted_pts[idx];
+                                let dx = px - q[0];
+                                let dy = py - q[1];
+                                let d2 = dx * dx + dy * dy;
+                                if d2 <= r2d_sq {
+                                    has_overlap = true;
                                 }
-                            } else {
-                                for idx in ns..ne {
-                                    if sorted_psid[idx] == my_s {
-                                        continue;
-                                    }
-                                    let q = sorted_pts[idx];
-                                    let dx = px - q[0];
-                                    let dy = py - q[1];
-                                    let d2 = dx * dx + dy * dy;
-                                    if d2 <= r2d_sq {
-                                        has_overlap = true;
-                                    }
-                                    if d2 < best_d3_sq {
-                                        let dz = pz - q[2];
-                                        let d3 = d2 + dz * dz;
-                                        if d3 < best_d3_sq {
-                                            best_d3_sq = d3;
-                                        }
+                                if d2 < best_d3_sq {
+                                    let dz = pz - q[2];
+                                    let d3 = d2 + dz * dz;
+                                    if d3 < best_d3_sq {
+                                        best_d3_sq = d3;
                                     }
                                 }
                             }
                         }
                     }
                 }
+            }
 
-                if has_overlap {
-                    res.push((orig, best_d3_sq.sqrt()));
+            if has_overlap {
+                // SAFETY: `order` is a bijection on `0..n`, so each `orig < core_n` is written once.
+                unsafe {
+                    out_ptr.write(orig, best_d3_sq.sqrt());
                 }
             }
-            res
-        })
-        .collect();
-
-    for chunk in cell_results {
-        for (orig, v) in chunk {
-            out[orig as usize] = v;
         }
-    }
+    });
     out
 }
 
@@ -1570,11 +2374,11 @@ fn compute_cross_swath_d3d_kdtree(
         }
         let (tree_2d, tree_3d) = rayon::join(
             || {
-                ImmutableKdTree::<f32, 2>::new_from_slice(&other_xy)
+                KdTree2D::new_from_slice(&other_xy)
                     .expect("failed to build 2D cross-swath k-d tree")
             },
             || {
-                ImmutableKdTree::<f32, 3>::new_from_slice(&other_xyz)
+                KdTree3D::new_from_slice(&other_xyz)
                     .expect("failed to build 3D cross-swath k-d tree")
             },
         );
@@ -1612,6 +2416,31 @@ fn compute_cross_swath_d3d_kdtree(
     out
 }
 
+/// Fast inline evaluation of `cos(acos(r) / 3.0)` for `r in [-1.0, 1.0]` with max error < 3e-12
+/// (eliminates both `libm::acos` and `libm::cos` calls in 3×3 Cardano eigensolver).
+#[inline(always)]
+fn fast_cos_acos_div3(r: f64) -> f64 {
+    // Substitute t = sqrt(0.5 * (1 + r)) = cos(acos(r) / 2), which is analytic on [0, 1]
+    // with exact endpoint c(0) = 0.5, c'(0) = 1/sqrt(3).
+    let t = (0.5 * (1.0 + r)).max(0.0).sqrt();
+    let p = (((-0.003_006_564_950_748_422 * t + 0.013_123_161_314_084_624) * t
+        - 0.029_197_882_000_632_752)
+        * t
+        + 0.052_807_518_943_276_21)
+        * t
+        - 0.111_076_832_250_662_28;
+    const INV_SQRT3: f64 = 0.577_350_269_189_625_8;
+    let c = 0.5 + t * (INV_SQRT3 + t * p);
+    // 1 Newton step on 4*c^3 - 3*c - r = 0 -> precision < 3e-12 across [-1, 1]
+    let fp = 12.0 * c * c - 3.0;
+    if fp > 1e-12 {
+        let f = (4.0 * c * c - 3.0) * c - r;
+        (c - f / fp).clamp(0.5, 1.0)
+    } else {
+        c.clamp(0.5, 1.0)
+    }
+}
+
 /// Fast closed-form 3×3 symmetric covariance descriptors `[planarity, linearity, sphericity,
 /// verticality, surface_variation]` using Cardano's trigonometric eigensolver with `nalgebra`
 /// fallback for degenerate/isotropic matrices.
@@ -1645,10 +2474,12 @@ fn cov_descriptors_from_cov(
             - m01 * (m01 * m22 - m12 * m02)
             + m02 * (m01 * m12 - m11 * m02);
         let r = (0.5 * det).clamp(-1.0, 1.0);
-        let phi = r.acos() * (1.0 / 3.0);
 
-        let e1_f64 = q + 2.0 * p * phi.cos();
-        let e3_f64 = q + 2.0 * p * (phi + (2.0 * std::f64::consts::FRAC_PI_3)).cos();
+        let c = fast_cos_acos_div3(r);
+        let s = (1.0 - c * c).max(0.0).sqrt();
+        const SQRT3: f64 = 1.732_050_807_568_877_2;
+        let e1_f64 = q + 2.0 * p * c;
+        let e3_f64 = q - p * (c + SQRT3 * s);
         let e2_f64 = 3.0 * q - e1_f64 - e3_f64;
 
         // Compute smallest-eigenvalue eigenvector via cross product of rows of (C - e3 * I)
@@ -1723,9 +2554,9 @@ fn cov_descriptors_from_cov(
 fn cov_descriptors_10_and_32(
     pts: &[[f32; 3]],
     q: [f32; 3],
-    k_indices: &[u32],
+    nbrs: &[kiddo::QueryResultItem<(), u32, f32>],
 ) -> ([f32; 5], [f32; 5]) {
-    let k = k_indices.len();
+    let k = nbrs.len();
     if k < 3 {
         return ([f32::NAN; 5], [f32::NAN; 5]);
     }
@@ -1744,8 +2575,8 @@ fn cov_descriptors_10_and_32(
     let mut syz = 0.0;
     let mut szz = 0.0;
 
-    for &idx in &k_indices[..k10] {
-        let p = pts[idx as usize];
+    for nb in &nbrs[..k10] {
+        let p = pts[nb.item as usize];
         let dx = p[0] as f64 - qx;
         let dy = p[1] as f64 - qy;
         let dz = p[2] as f64 - qz;
@@ -1777,8 +2608,8 @@ fn cov_descriptors_10_and_32(
         return (c10, c10);
     }
 
-    for &idx in &k_indices[k10..k] {
-        let p = pts[idx as usize];
+    for nb in &nbrs[k10..k] {
+        let p = pts[nb.item as usize];
         let dx = p[0] as f64 - qx;
         let dy = p[1] as f64 - qy;
         let dz = p[2] as f64 - qz;
@@ -1926,6 +2757,7 @@ pub fn extract_features_with_progress(
         &is_elm_low_all,
         params,
         &gs20.dz_p05,
+        &gs5.groups.order,
         core_n,
     );
     let is_elm_low = is_elm_low_all[..core_n].to_vec();
@@ -1966,113 +2798,224 @@ pub fn extract_features_with_progress(
     };
     timings.extra_dims = t.elapsed();
 
-    // 5. Parallel 3D k-NN distances, k=10 / k=32 covariance geometry, and zero-alloc voxel radius counts
+    // 5. Parallel 3D k-NN distances, k=10 / k=32 covariance geometry, and voxel radius counts
     report("k-d tree");
     let t = Instant::now();
-    let pts: Vec<[f32; 3]> = (0..n)
-        .map(|i| [x[i] as f32, y[i] as f32, z[i] as f32])
-        .collect();
-    let tree: ImmutableKdTree<f32, 3> =
-        ImmutableKdTree::new_from_slice(&pts).expect("failed to build 3D k-d tree");
+    let grid4 = build_voxel_grid_4m(&x, &y, &z);
     let k_eff = NonZero::new(n.min(32)).unwrap();
     timings.knn_build = t.elapsed();
 
     report("knn/cov");
     let t = Instant::now();
-    let knn_geom: Vec<[f32; 16]> = (0..core_n)
-        .into_par_iter()
-        .map_init(
-            || Vec::with_capacity(32),
-            |idx_buf, i| {
-                let q = pts[i];
+    let mut d_k1 = vec![0.0f32; core_n];
+    let mut d_k5 = vec![0.0f32; core_n];
+    let mut d_k15 = vec![0.0f32; core_n];
+    let mut d_k31 = vec![0.0f32; core_n];
+    let mut d_ratio_31_5 = vec![0.0f32; core_n];
+    let mut d_mean_15 = vec![0.0f32; core_n];
+    let mut planarity_k10 = vec![0.0f32; core_n];
+    let mut linearity_k10 = vec![0.0f32; core_n];
+    let mut sphericity_k10 = vec![0.0f32; core_n];
+    let mut verticality_k10 = vec![0.0f32; core_n];
+    let mut surface_variation_k10 = vec![0.0f32; core_n];
+    let mut planarity_k32 = vec![0.0f32; core_n];
+    let mut linearity_k32 = vec![0.0f32; core_n];
+    let mut sphericity_k32 = vec![0.0f32; core_n];
+    let mut verticality_k32 = vec![0.0f32; core_n];
+    let mut surface_variation_k32 = vec![0.0f32; core_n];
+
+    let out_ptrs = [
+        SyncMutPtr(d_k1.as_mut_ptr()),
+        SyncMutPtr(d_k5.as_mut_ptr()),
+        SyncMutPtr(d_k15.as_mut_ptr()),
+        SyncMutPtr(d_k31.as_mut_ptr()),
+        SyncMutPtr(d_ratio_31_5.as_mut_ptr()),
+        SyncMutPtr(d_mean_15.as_mut_ptr()),
+        SyncMutPtr(planarity_k10.as_mut_ptr()),
+        SyncMutPtr(linearity_k10.as_mut_ptr()),
+        SyncMutPtr(sphericity_k10.as_mut_ptr()),
+        SyncMutPtr(verticality_k10.as_mut_ptr()),
+        SyncMutPtr(surface_variation_k10.as_mut_ptr()),
+        SyncMutPtr(planarity_k32.as_mut_ptr()),
+        SyncMutPtr(linearity_k32.as_mut_ptr()),
+        SyncMutPtr(sphericity_k32.as_mut_ptr()),
+        SyncMutPtr(verticality_k32.as_mut_ptr()),
+        SyncMutPtr(surface_variation_k32.as_mut_ptr()),
+    ];
+
+    let (n_neighbors_r1, n_neighbors_r4) = if let Some(ref g) = grid4 {
+        let mut r1 = vec![0.0f32; core_n];
+        let mut r4 = vec![0.0f32; core_n];
+        let r1_ptr = SyncMutPtr(r1.as_mut_ptr());
+        let r4_ptr = SyncMutPtr(r4.as_mut_ptr());
+
+        let sparse_positions =
+            compute_fused_voxel_knn_and_radius(g, core_n, &out_ptrs, r1_ptr, r4_ptr);
+        let fused_dur = t.elapsed();
+
+        if !sparse_positions.is_empty() {
+            let t_tree = Instant::now();
+            let tree: KdTree3D =
+                KdTree3D::new_from_slice(&g.sorted_pts).expect("failed to build 3D k-d tree");
+            timings.knn_build += t_tree.elapsed();
+
+            let t_sp = Instant::now();
+            let tree_pts = &g.sorted_pts;
+            let ord = &g.order;
+            sparse_positions.par_iter().for_each_init(
+                || tree.create_scratch::<SquaredEuclidean<f32>>(),
+                |scratch, &pos_u32| {
+                    let pos = pos_u32 as usize;
+                    let orig = ord[pos] as usize;
+                    let q = tree_pts[pos];
+                    let nbrs = tree
+                        .query(&q)
+                        .nearest_n::<SquaredEuclidean<f32>>(k_eff)
+                        .with_scratch(scratch)
+                        .execute();
+
+                    let len = nbrs.len();
+                    let end15 = len.min(16);
+                    let mut d1 = f32::NAN;
+                    let mut d5 = f32::NAN;
+                    let mut d15 = f32::NAN;
+                    let d_mean = if end15 > 1 {
+                        let mut s = 0.0f32;
+                        for j in 1..end15 {
+                            let dj = nbrs[j].distance.sqrt();
+                            s += dj;
+                            if j == 1 {
+                                d1 = dj;
+                            } else if j == 5 {
+                                d5 = dj;
+                            } else if j == 15 {
+                                d15 = dj;
+                            }
+                        }
+                        s / ((end15 - 1) as f32)
+                    } else {
+                        f32::NAN
+                    };
+                    let d31 = if 31 < len {
+                        nbrs[31].distance.sqrt()
+                    } else {
+                        f32::NAN
+                    };
+                    let d_ratio = d31 / (d5 + EPS);
+                    let (c10, c32) = cov_descriptors_10_and_32(tree_pts, q, &nbrs);
+
+                    unsafe {
+                        out_ptrs[0].write(orig, d1);
+                        out_ptrs[1].write(orig, d5);
+                        out_ptrs[2].write(orig, d15);
+                        out_ptrs[3].write(orig, d31);
+                        out_ptrs[4].write(orig, d_ratio);
+                        out_ptrs[5].write(orig, d_mean);
+                        out_ptrs[6].write(orig, c10[0]);
+                        out_ptrs[7].write(orig, c10[1]);
+                        out_ptrs[8].write(orig, c10[2]);
+                        out_ptrs[9].write(orig, c10[3]);
+                        out_ptrs[10].write(orig, c10[4]);
+                        out_ptrs[11].write(orig, c32[0]);
+                        out_ptrs[12].write(orig, c32[1]);
+                        out_ptrs[13].write(orig, c32[2]);
+                        out_ptrs[14].write(orig, c32[3]);
+                        out_ptrs[15].write(orig, c32[4]);
+                    }
+                },
+            );
+            timings.knn_cov = fused_dur + t_sp.elapsed();
+        } else {
+            timings.knn_cov = fused_dur;
+        }
+        timings.radius = Duration::ZERO;
+        (r1, r4)
+    } else {
+        let t_tree = Instant::now();
+        let fallback_pts: Vec<[f32; 3]> = (0..n)
+            .into_par_iter()
+            .map(|i| [x[i] as f32, y[i] as f32, z[i] as f32])
+            .collect();
+        let tree: KdTree3D =
+            KdTree3D::new_from_slice(&fallback_pts).expect("failed to build 3D k-d tree");
+        timings.knn_build += t_tree.elapsed();
+
+        let t_knn = Instant::now();
+        (0..core_n).into_par_iter().for_each_init(
+            || tree.create_scratch::<SquaredEuclidean<f32>>(),
+            |scratch, orig| {
+                let q = fallback_pts[orig];
                 let nbrs = tree
                     .query(&q)
                     .nearest_n::<SquaredEuclidean<f32>>(k_eff)
+                    .with_scratch(scratch)
                     .execute();
-                idx_buf.clear();
-                for nb in &nbrs {
-                    idx_buf.push(nb.item);
-                }
-
-                let get_d = |pos: usize| -> f32 {
-                    if pos < nbrs.len() {
-                        nbrs[pos].distance.sqrt()
-                    } else {
-                        f32::NAN
+                let len = nbrs.len();
+                let end15 = len.min(16);
+                let mut d1 = f32::NAN;
+                let mut d5 = f32::NAN;
+                let mut d15 = f32::NAN;
+                let d_mean = if end15 > 1 {
+                    let mut s = 0.0f32;
+                    for j in 1..end15 {
+                        let dj = nbrs[j].distance.sqrt();
+                        s += dj;
+                        if j == 1 {
+                            d1 = dj;
+                        } else if j == 5 {
+                            d5 = dj;
+                        } else if j == 15 {
+                            d15 = dj;
+                        }
                     }
-                };
-
-                let d1 = get_d(1);
-                let d5 = get_d(5);
-                let d15 = get_d(15);
-                let d31 = get_d(31);
-                let d_ratio = d31 / (d5 + EPS);
-
-                let end15 = nbrs.len().min(16);
-                let d_mean_15 = if end15 > 1 {
-                    let s: f32 = nbrs[1..end15].iter().map(|nb| nb.distance.sqrt()).sum();
                     s / ((end15 - 1) as f32)
                 } else {
                     f32::NAN
                 };
+                let d31 = if 31 < len {
+                    nbrs[31].distance.sqrt()
+                } else {
+                    f32::NAN
+                };
+                let d_ratio = d31 / (d5 + EPS);
+                let (c10, c32) = cov_descriptors_10_and_32(&fallback_pts, q, &nbrs);
 
-                let (c10, c32) = cov_descriptors_10_and_32(&pts, q, idx_buf);
-
-                [
-                    d1, d5, d15, d31, d_ratio, d_mean_15, c10[0], c10[1], c10[2], c10[3], c10[4],
-                    c32[0], c32[1], c32[2], c32[3], c32[4],
-                ]
+                unsafe {
+                    out_ptrs[0].write(orig, d1);
+                    out_ptrs[1].write(orig, d5);
+                    out_ptrs[2].write(orig, d15);
+                    out_ptrs[3].write(orig, d31);
+                    out_ptrs[4].write(orig, d_ratio);
+                    out_ptrs[5].write(orig, d_mean);
+                    out_ptrs[6].write(orig, c10[0]);
+                    out_ptrs[7].write(orig, c10[1]);
+                    out_ptrs[8].write(orig, c10[2]);
+                    out_ptrs[9].write(orig, c10[3]);
+                    out_ptrs[10].write(orig, c10[4]);
+                    out_ptrs[11].write(orig, c32[0]);
+                    out_ptrs[12].write(orig, c32[1]);
+                    out_ptrs[13].write(orig, c32[2]);
+                    out_ptrs[14].write(orig, c32[3]);
+                    out_ptrs[15].write(orig, c32[4]);
+                }
             },
-        )
-        .collect();
-    timings.knn_cov = t.elapsed();
+        );
+        timings.knn_cov = t_knn.elapsed();
 
-    report("radius");
-    let t = Instant::now();
-    let (n_neighbors_r1, n_neighbors_r4) = compute_radius_counts(&pts, core_n, &tree);
-    timings.radius = t.elapsed();
-
-    let mut d_k1 = Vec::with_capacity(core_n);
-    let mut d_k5 = Vec::with_capacity(core_n);
-    let mut d_k15 = Vec::with_capacity(core_n);
-    let mut d_k31 = Vec::with_capacity(core_n);
-    let mut d_ratio_31_5 = Vec::with_capacity(core_n);
-    let mut d_mean_15 = Vec::with_capacity(core_n);
-    let mut planarity_k10 = Vec::with_capacity(core_n);
-    let mut linearity_k10 = Vec::with_capacity(core_n);
-    let mut sphericity_k10 = Vec::with_capacity(core_n);
-    let mut verticality_k10 = Vec::with_capacity(core_n);
-    let mut surface_variation_k10 = Vec::with_capacity(core_n);
-    let mut planarity_k32 = Vec::with_capacity(core_n);
-    let mut linearity_k32 = Vec::with_capacity(core_n);
-    let mut sphericity_k32 = Vec::with_capacity(core_n);
-    let mut verticality_k32 = Vec::with_capacity(core_n);
-    let mut surface_variation_k32 = Vec::with_capacity(core_n);
-
-    for row in knn_geom {
-        d_k1.push(row[0]);
-        d_k5.push(row[1]);
-        d_k15.push(row[2]);
-        d_k31.push(row[3]);
-        d_ratio_31_5.push(row[4]);
-        d_mean_15.push(row[5]);
-        planarity_k10.push(row[6]);
-        linearity_k10.push(row[7]);
-        sphericity_k10.push(row[8]);
-        verticality_k10.push(row[9]);
-        surface_variation_k10.push(row[10]);
-        planarity_k32.push(row[11]);
-        linearity_k32.push(row[12]);
-        sphericity_k32.push(row[13]);
-        verticality_k32.push(row[14]);
-        surface_variation_k32.push(row[15]);
-    }
+        report("radius");
+        let t_rad = Instant::now();
+        let res = compute_radius_counts_fallback(&fallback_pts, core_n, &tree);
+        timings.radius = t_rad.elapsed();
+        res
+    };
 
     // 6. Cross-swath consistency
     report("cross-swath");
     let t = Instant::now();
     let cross_swath_d3d = compute_cross_swath_d3d(
-        &pts,
+        &x,
+        &y,
+        &z,
         &cloud.point_source_id,
         core_n,
         5.0,
@@ -2140,4 +3083,116 @@ pub fn extract_features_with_progress(
         },
         timings,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_percentiles_3_in_place_matches_full_sort() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_f32 = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 40) as f32) * 0.01 - 50.0
+        };
+        for len in [1usize, 2, 3, 5, 16, 32, 33, 50, 127, 128, 257] {
+            let orig: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+            let mut sorted = orig.clone();
+            sorted.sort_unstable_by(f32::total_cmp);
+            for &(q1, q2, q3) in &[(5.0, 50.0, 95.0), (25.0, 50.0, 75.0)] {
+                let mut buf = orig.clone();
+                let (a, b, c) = percentiles_3_in_place(&mut buf, q1, q2, q3);
+                assert_eq!(a.to_bits(), percentile_sorted(&sorted, q1).to_bits(), "len={len} q1={q1}");
+                assert_eq!(b.to_bits(), percentile_sorted(&sorted, q2).to_bits(), "len={len} q2={q2}");
+                assert_eq!(c.to_bits(), percentile_sorted(&sorted, q3).to_bits(), "len={len} q3={q3}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_fast_cos_acos_div3_accuracy() {
+        for i in 0..=10_000 {
+            let r = -1.0 + 2.0 * (i as f64) / 10_000.0;
+            let got = fast_cos_acos_div3(r);
+            let expected = (r.acos() / 3.0).cos();
+            assert!(
+                (got - expected).abs() < 1e-11,
+                "r={r}: got={got}, expected={expected}, diff={}",
+                (got - expected).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn test_morph_1d_matches_naive_2d() {
+        for &(rows, cols, r) in &[(7usize, 9usize, 2usize), (17, 35, 3), (5, 20, 8)] {
+            let src: Vec<f64> = (0..rows * cols)
+                .map(|i| ((i * 37 + 11) % 101) as f64 * 0.13)
+                .collect();
+            for is_min in [true, false] {
+                let mut got = vec![0.0f64; rows * cols];
+                let mut tmp = vec![0.0f64; rows * cols];
+                morph_1d_with_scratch(&src, &mut got, &mut tmp, rows, cols, r, is_min);
+
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let mut acc = if is_min { f64::INFINITY } else { f64::NEG_INFINITY };
+                        let r0 = row.saturating_sub(r);
+                        let r1 = (row + r).min(rows - 1);
+                        let c0 = col.saturating_sub(r);
+                        let c1 = (col + r).min(cols - 1);
+                        for nr in r0..=r1 {
+                            for nc in c0..=c1 {
+                                let v = src[nr * cols + nc];
+                                acc = if is_min { acc.min(v) } else { acc.max(v) };
+                            }
+                        }
+                        assert!(
+                            (got[row * cols + col] - acc).abs() < 1e-12,
+                            "mismatch at ({row},{col}) for {rows}x{cols} r={r} is_min={is_min}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_parallel_cluster_matches_fallback() {
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        };
+        let n = 1500usize;
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut z = Vec::with_capacity(n);
+        for i in 0..n {
+            // 3 distinct clusters plus scattered isolated points
+            if i < 1200 {
+                let c = (i % 3) as f64 * 15.0;
+                x.push(c + next() * 6.0);
+                y.push(c + next() * 6.0);
+                z.push(next() * 3.0);
+            } else {
+                x.push(next() * 80.0);
+                y.push(next() * 80.0);
+                z.push(10.0 + next() * 40.0);
+            }
+        }
+        let fast = compute_log_cluster_size(&x, &y, &z, 2.0, 1200);
+        let exact = compute_log_cluster_size_fallback(&x, &y, &z, 2.0, 1200);
+        assert_eq!(fast.len(), exact.len());
+        for i in 0..fast.len() {
+            assert_eq!(
+                fast[i].to_bits(),
+                exact[i].to_bits(),
+                "cluster mismatch at i={i}: fast={} exact={}",
+                fast[i],
+                exact[i]
+            );
+        }
+    }
 }
