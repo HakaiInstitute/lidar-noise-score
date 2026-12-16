@@ -24,10 +24,6 @@ const VERSION: &str = match option_env!("LNS_VERSION") {
     about = "Score aerial LiDAR LAS/LAZ tiles with a LightGBM model and write a NoiseProb ExtraBytes VLR."
 )]
 struct Cli {
-    /// Number of Rayon worker threads (defaults to all available CPUs).
-    #[arg(long, global = true)]
-    threads: Option<usize>,
-
     #[command(subcommand)]
     command: Commands,
 }
@@ -76,6 +72,10 @@ enum Commands {
         #[arg(long)]
         timings: bool,
 
+        /// Number of Rayon worker threads (defaults to all available CPUs).
+        #[arg(long)]
+        threads: Option<usize>,
+
         /// Number of tiles to process concurrently (overlaps LAZ I/O and serial phases).
         #[arg(long, default_value_t = 1)]
         tile_workers: usize,
@@ -108,18 +108,25 @@ enum Commands {
         /// Euclidean clustering tolerance (m).
         #[arg(long, default_value_t = 2.0)]
         cluster_tolerance: f64,
+
+        /// Number of Rayon worker threads (defaults to all available CPUs).
+        #[arg(long)]
+        threads: Option<usize>,
     },
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-
-    if let Some(n) = cli.threads {
+fn configure_threads(threads: Option<usize>) -> Result<()> {
+    if let Some(n) = threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n.max(1))
             .build_global()
             .context("Failed to configure Rayon thread pool")?;
     }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
 
     match cli.command {
         Commands::Score {
@@ -133,10 +140,13 @@ fn main() -> Result<()> {
             skip_existing,
             quiet,
             timings,
+            threads,
             tile_workers,
             subtile_size,
             early_exit,
         } => {
+            configure_threads(threads)?;
+
             let loaded_model = NoiseModel::from_json_path(&model)?;
             let files = discover_las_files(&inputs, recursive)?;
             if !quiet {
@@ -218,7 +228,9 @@ fn main() -> Result<()> {
             input,
             output,
             cluster_tolerance,
+            threads,
         } => {
+            configure_threads(threads)?;
             let (cloud, n_core) = read_buffered_tile(&input, &[], 0.0)?;
             let params = FeatureParams {
                 cluster_tolerance,

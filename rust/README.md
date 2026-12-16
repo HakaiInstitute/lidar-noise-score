@@ -59,7 +59,6 @@ Download the release binary (`lns-windows-x86_64.exe` or `lns-linux-x86_64`) and
 ### Global Flags
 
 - `-V, --version`: Print the installed `lns` version (stamped with the git release tag on CI builds).
-- `--threads <N>`: Cap Rayon worker threads across all subcommands.
 
 ### `lns info <MODEL>`
 
@@ -67,7 +66,7 @@ Prints fold count, total trees, expected feature count (`49`), and recommended t
 
 ### `lns extract <INPUT> -o <OUTPUT.csv>`
 
-Extracts all 49 features for a single LAS/LAZ tile to CSV (useful for feature inspection or verifying Rust/Python parity).
+Extracts all 49 features for a single LAS/LAZ tile to CSV (useful for feature inspection or verifying Rust/Python parity). Supports `--cluster-tolerance <METERS>` and `--threads <N>`.
 
 ---
 
